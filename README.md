@@ -16,7 +16,7 @@ retrying verifies their hashes and resumes publication. Publication removes that
 Local image scans serialize access to the shared Trivy cache across repositories.
 All downloads of executable tooling have pinned versions and checksums.
 Local `deploy`, `verify`, `publish` and `fix` queue behind the monorepo's
-`tools/heavy` admission lock and run at utility priority; hosted runners are dedicated.
+`tools/heavy` admission lock and run at utility priority; CI runners are dedicated machines.
 
 ## Pinning and CI
 
@@ -25,16 +25,20 @@ Local `deploy`, `verify`, `publish` and `fix` queue behind the monorepo's
 application commits `.github/workflows/web-release.yml` byte for byte as
 `python3 .release/deploy.py template` prints it; its steps only call the deploy
 command (`status`, `verify`, `publish`, `audit`, `fix`, `apply-fix`, `refresh`).
-Jobs holding a write token never install, build or run dependency code: `publish`
-uploads a verified artifact, `apply-fix` commits a qualified lockfile, and `refresh`
-moves the pin.
+Private repositories have no GitHub-hosted minutes or artifact storage, so their jobs
+run on the owner's self-hosted `ci-web` guest (servers inventory `builders`); public
+sources, listed in `HOSTED_REPOSITORIES` and nowhere else, keep hosted runners. A job
+verifies and publishes in one checkout and passes nothing to another job. Jobs
+administer their guest, so separate jobs would not isolate the write token; within a
+job, dependency code still runs without credentials, and `publish`, `apply-fix` and
+`refresh` install and build nothing.
 After its tests, this repository's CI publishes an immutable `publisher-<commit>`
 release carrying `publisher.json` (`ref`, `sha256`, and the `template` and `deploy`
 command digests). The weekly `refresh` job adopts the newest such release that
 descends from the current pin and whose template and deploy-command digests match
 the application's committed files, by committing the two pin lines to `main` as
 `github-actions[bot]`, then dispatches the release. `GITHUB_TOKEN` cannot change
-workflow files, so a release that changes either fails `refresh` and the daily audit
+workflow files, so a release that changes either fails `refresh` and the weekly audit
 with an owner-action message: `python3 release.py adopt <app>...` from a committed,
 pushed checkout of this repository writes the pin and template into each application;
 review and commit them there.
@@ -42,7 +46,7 @@ review and commit them there.
 ## Standards
 
 `conform` has two parts. The static part needs no install or build and runs in
-every verification and in the daily scheduled audit: package scripts (`check`
+every verification and in the weekly scheduled audit: package scripts (`check`
 stays light; `check:all` and every heavy entrypoint such as bench, e2e, browser or
 image-build scripts run through `tools/heavy`), one exact package manager and
 lockfile, private packages, the uniform 7-day release-age cooldown
@@ -65,25 +69,25 @@ unused declarations fail. Policies need `object-src 'none'`, `base-uri 'self'` o
 `"sso": true` for SSO-protected hosts. Markers become literal Gatus body patterns:
 1-128 printable ASCII characters without edge spaces, `$ * ? [ ] \`, or a
 space-delimited comparison operator. Qualification requires each marker in its
-output file and each response on the native amd64 host to equal that file's bytes.
+output file and each response of the qualified amd64 image to equal that file's bytes.
 The manifest (policy 2) carries `health: [{host, path, sha256, marker[, sso]}]`,
 which the deployment gate requests through the edge and monitoring polls.
 
 ## Dependency audits and security fixes
 
 The config's `audit` argv is the dependency gate for both release verification
-and `python3 .release/deploy.py audit`. The daily scheduled job runs that gate and
+and `python3 .release/deploy.py audit`. The weekly scheduled job runs that gate and
 the static standards against the committed lockfile with the pinned manager,
 without installing app dependencies, building or publishing; the dependency audit
-gets no credentials, and a read-only token only checks publisher adoption.
+gets no credentials, and the token only checks publisher adoption.
 An existing immutable release never skips this audit. When it fails, the same
-read-only job runs `fix`: the manager's lockfile-only fix (`npm audit fix
+job runs `fix`: the manager's lockfile-only fix (`npm audit fix
 --package-lock-only` or `pnpm audit --fix=update`, both under the committed cooldown),
 refusing any change outside the lockfile, re-auditing and committing locally. It
-uploads the lockfile and records the commit's tree before `verify` installs and
-builds that commit. Only then does a separate write job run `apply-fix`, which
-installs and builds nothing: it accepts exactly the lockfile, requires the recorded
-tree, fast-forwards `main` as `github-actions[bot]` and dispatches the release.
+records the commit's tree before `verify` installs and builds that commit. Only then
+does `apply-fix`, which installs and builds nothing, accept that local commit: one
+`github-actions[bot]` commit on the current `main` changing exactly the lockfile with
+the recorded tree. It fast-forwards `main` and dispatches the release.
 Fixes that need manifest changes stay reviewed source changes and leave the
 scheduled run failing, as does a failed audit with no dependency finding.
 
@@ -116,8 +120,8 @@ only for hosts listed in the servers inventory.
 
 The publisher scans committed source for secrets, runs `check`, preserves the app's
 dependency/license/SBOM gates, builds once, checks required output and hashes the
-artifact. It builds a copy-only amd64 image from a pinned nginx base, checks the
-exact digest on native amd64, and scans high/critical fixable vulnerabilities before
+artifact. It builds a copy-only amd64 image from a pinned nginx base, runs the
+exact digest as linux/amd64, and scans high/critical fixable vulnerabilities before
 publishing. Failed qualification never becomes a deployable release. Images must
 be private. Provider build credentials stay local or in the existing GitHub secrets.
 This repository scans the pinned base daily and weekly moves it to the newest
@@ -131,13 +135,14 @@ their content changes. Their timestamps are normalized so unchanged assets, incl
 speech models, share layers across cold builds. Other files retain modification times
 for HTTP cache validation.
 
-On ARM, configure a native qualification host once in
-`~/.config/app-releases/config.json`, for example `{"qualifier":"server@your-host"}`,
-or set `RELEASE_QUALIFIER`. The existing controller host can perform this short
-container check over SSH using its own read-only registry identity. It does
-not build the app or receive the laptop's publishing credentials. Temporary
-containers, credentials and newly pulled qualification images are removed.
-Native amd64 CI qualifies locally.
+Qualification runs on the publishing Docker daemon: natively on amd64, and through
+the daemon's amd64 emulation on arm64 (Rosetta in the CI guest). The deployment
+gate repeats the same byte checks natively through the edge. A native host can be
+chosen instead in `~/.config/app-releases/config.json`, for example
+`{"qualifier":"server@your-host"}`, or with `RELEASE_QUALIFIER`: the controller host
+performs the short container check over SSH using its own read-only registry
+identity, without building the app or receiving the laptop's publishing credentials.
+Temporary containers, credentials and newly pulled qualification images are removed.
 
 ## Publication
 

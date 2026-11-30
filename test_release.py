@@ -302,7 +302,6 @@ class PublicationTests(unittest.TestCase):
             checks = [{'path': path, 'sha256': hashlib.sha256(body).hexdigest()}]
             environment = {'http_proxy': f'http://127.0.0.1:{port}'} if proxy else {}
             with patch.object(subprocess, 'run', side_effect=docker), \
-                    patch.object(release.platform, 'machine', return_value='x86_64'), \
                     patch.object(signal, 'signal'), patch.object(time, 'sleep'), \
                     patch.object(sys, 'argv', ['accept', 'fixture@sha256:abc', json.dumps(checks)]), \
                     patch.dict(release.os.environ, environment, clear=True), \
@@ -504,10 +503,13 @@ class ToolCacheTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
                 release.pinned_executable('gitleaks-test', 'https://example.test/gitleaks.tar.gz', '0' * 64, 'gitleaks')
 
-    def test_the_audit_job_restores_but_never_saves_the_shared_tool_cache(self):
-        audit = re.search(r'^  audit:\n(.*?)(?=^  [\w-]+:\n)', release.TEMPLATE, re.M | re.S)[1]
-        self.assertIn('actions/cache/restore@', audit)
-        self.assertNotRegex(audit, r'actions/cache@')
+    def test_private_releases_run_self_hosted_without_hosted_storage_or_daily_schedules(self):
+        runner = ("${{ contains(fromJSON('" + json.dumps(list(release.HOSTED_REPOSITORIES), separators=(',', ':'))
+                  + "'), github.repository) && 'ubuntu-24.04' || fromJSON('[\"self-hosted\",\"Linux\",\"ci-web\"]') }}")
+        jobs = re.findall(r'^  ([\w-]+):\n', release.TEMPLATE.split('\njobs:\n', 1)[1], re.M)
+        self.assertEqual(re.findall(r'^    runs-on: (.*)$', release.TEMPLATE, re.M), [runner] * len(jobs))
+        self.assertNotRegex(release.TEMPLATE, r'upload-artifact|download-artifact|actions/cache|needs:')
+        self.assertEqual(re.findall(r"cron: '([^']+)'", release.TEMPLATE), ['17 5 * * 1', '47 4 * * 1'])
 
     def test_ci_checks_out_only_declared_build_submodules(self):
         self.assertNotIn('submodules: true', release.TEMPLATE)
@@ -676,6 +678,14 @@ class ConformTests(unittest.TestCase):
         self.assertIn('.release/config.json audit must name the dependency audit command', release.conform_release(CONFIG | {'audit': []}))
         self.assertEqual(release.conform_release({**CONFIG, 'audit': ['exec', 'node', 'scripts/audit-dependencies.mjs']}), [])
 
+    def test_only_listed_public_sources_use_hosted_runners(self):
+        hosted = 'Public sources, and only they, must be listed in the publisher HOSTED_REPOSITORIES'
+        public = release.HOSTED_REPOSITORIES[0]
+        self.assertEqual(release.conform_release({**CONFIG, 'repository': public, 'allowPublicSource': True}), [])
+        self.assertEqual(release.conform_release({**CONFIG, 'repository': 'xmanatee/private'}), [])
+        self.assertIn(hosted, release.conform_release({**CONFIG, 'repository': 'xmanatee/other', 'allowPublicSource': True}))
+        self.assertIn(hosted, release.conform_release({**CONFIG, 'repository': public}))
+
     def test_bundle_rejects_telemetry_and_external_assets_but_not_a_mentioned_url(self):
         self.write('dist/assets/b.js', 'a="https://o1.ingest.sentry.io/1";b="https://docs.example.net/p"')
         self.write('dist/index.html', '<link rel="stylesheet" href="https://fonts.googleapis.com/css"><script src="//cdn.test/x.js"></script>')
@@ -762,7 +772,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(self.commit(), [])
 
     def test_template_drift_and_the_retired_caller_are_rejected(self):
-        self.write(release.WORKFLOW, release.TEMPLATE.replace("'17 5 * * *'", "'18 5 * * *'"))
+        self.write(release.WORKFLOW, release.TEMPLATE.replace("'17 5 * * 1'", "'18 5 * * 1'"))
         self.write('.github/workflows/ci.yml', f'jobs:\n  release:\n    uses: {release.LEGACY_CALLER}@abc\n')
         issues = self.commit()
         self.assertIn(f'{release.WORKFLOW} must equal the publisher template (python3 .release/deploy.py template)', issues)
@@ -846,7 +856,6 @@ class MaintenanceTests(unittest.TestCase):
         (self.root / '.gitignore').write_text('ignored/\n')
         self.git('add', '--all')
         self.git('commit', '--quiet', '-m', 'Application')
-        self.artifact = Path(directory.name) / 'fix'
         self.pushed = []
 
     def head(self):
@@ -874,53 +883,51 @@ assert sys.argv[1:] == ['audit', 'fix', '--package-lock-only'], sys.argv
                 patch.object(release, 'verify', side_effect=AssertionError('fix must not install or build')), \
                 patch.object(release, 'push_main', side_effect=AssertionError('fix must not push')), \
                 patch.dict(release.os.environ, {'GITHUB_OUTPUT': str(outputs)}):
-            release.fix(gh, self.root, self.revision, 'owner/app', {'audit': ['audit']}, self.artifact)
+            release.fix(gh, self.root, self.revision, 'owner/app', {'audit': ['audit']})
         return gh, outputs.read_text()
 
-    def apply(self, tree, revision=None):
-        revision = revision or self.head()
-        gh = MaintenanceGitHub(main=lambda: revision)
+    def apply(self, tree, main):
+        gh = MaintenanceGitHub(main=lambda: main)
         with patch.object(release, 'toolchain', side_effect=AssertionError('apply-fix must not install')), \
                 patch.object(release, 'run', wraps=release.run) as run, \
                 patch.object(release, 'push_main', side_effect=lambda root, repository, token, commit: self.pushed.append(commit)):
-            release.apply_fix(gh, self.root, revision, 'owner/app', {'audit': ['audit']}, self.artifact, tree)
+            release.apply_fix(gh, self.root, self.head(), 'owner/app', {'audit': ['audit']}, tree)
         self.assertTrue(all(Path(str(call.args[0][0])).name == 'git' for call in run.call_args_list))
         return gh
 
-    def test_a_lockfile_only_fix_is_resolved_without_credentials_then_pushed_by_a_job_that_builds_nothing(self):
+    def test_a_lockfile_only_fix_is_resolved_without_credentials_then_pushed_without_building(self):
         base = self.head()
         _, outputs = self.fix("lock.write_text('{\"fixed\":true}\\n')")
         tree = self.git('rev-parse', 'HEAD^{tree}')
         self.assertEqual(outputs, f'tree={tree}\n')
         self.assertEqual(self.git('log', '-1', '--format=%an <%ae>'), f'{release.BOT[0]} <{release.BOT[1]}>')
         self.assertEqual(self.git('show', '--name-only', '--format=', 'HEAD'), 'package-lock.json')
-        self.assertEqual([path.name for path in self.artifact.iterdir()], ['package-lock.json'])
-        # The write job starts from the same main in a fresh checkout.
-        self.git('reset', '--quiet', '--hard', base)
-        gh = self.apply(tree)
+        # Verify qualifies this local commit; apply-fix then pushes exactly it.
+        gh = self.apply(tree, base)
         self.assertEqual(self.pushed, [self.head()])
-        self.assertEqual(self.git('rev-parse', 'HEAD^{tree}'), tree)
-        self.assertEqual(self.git('log', '-1', '--format=%an <%ae>'), f'{release.BOT[0]} <{release.BOT[1]}>')
         self.assertIn(('POST', 'repos/owner/app/actions/workflows/web-release.yml/dispatches', {'ref': 'main'}), gh.calls)
 
-    def test_apply_fix_refuses_artifacts_that_differ_from_the_qualified_tree_or_touch_other_paths(self):
+    def test_apply_fix_refuses_commits_that_differ_from_the_qualified_fix(self):
         base = self.head()
         self.fix("lock.write_text('{\"fixed\":true}\\n')")
+        fixed = self.head()
         tree = self.git('rev-parse', 'HEAD^{tree}')
-        self.git('reset', '--quiet', '--hard', base)
-        lockfile = self.artifact / 'package-lock.json'
-        for prepare, qualified, message in [
-                (lambda: lockfile.write_text('{"fixed":"other"}\n'), tree, 'differs from the qualified fix'),
-                (lambda: lockfile.write_text('{"vulnerable":true}\n'), tree, 'does not change exactly'),
-                (lambda: (self.artifact / 'package.json').write_text('{}'), tree, 'only package-lock.json'),
-                (lambda: None, '', 'qualified fix tree')]:
-            for path in self.artifact.iterdir():
-                path.unlink()
-            lockfile.write_text('{"fixed":true}\n')
+        def amend(author=None, **files):
+            for name, text in files.items():
+                (self.root / name).write_text(text)
+            self.git('add', '--all')
+            self.git('commit', '--quiet', '--amend', '--no-edit', *(['--author', author] if author else []))
+        for prepare, qualified, main, message in [
+                (lambda: amend(**{'package-lock.json': '{"fixed":"other"}\n'}), tree, base, 'differs from the qualified fix'),
+                (lambda: amend(**{'other.txt': 'unqualified'}), tree, base, 'changing exactly package-lock.json'),
+                (lambda: amend(author='Someone <someone@example.invalid>'), tree, base, 'changing exactly package-lock.json'),
+                (lambda: (self.root / 'package-lock.json').write_text('dirty'), tree, base, 'clean checkout'),
+                (lambda: None, tree, 'f' * 40, 'current main'),
+                (lambda: None, '', base, 'qualified fix tree')]:
             prepare()
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                self.apply(qualified, base)
-            self.git('reset', '--quiet', '--hard', base)
+                self.apply(qualified, main)
+            self.git('reset', '--quiet', '--hard', fixed)
         self.assertEqual(self.pushed, [])
 
     def test_non_lockfile_changes_and_ineffective_fixes_are_refused(self):
@@ -934,7 +941,6 @@ assert sys.argv[1:] == ['audit', 'fix', '--package-lock-only'], sys.argv
                 self.fix(change)
             self.git('checkout', '--quiet', '--', '.')
             self.git('clean', '--quiet', '-fd')
-        self.assertFalse(self.artifact.exists())
 
     def test_a_passing_dependency_audit_or_a_stale_checkout_changes_nothing(self):
         (self.root / 'package-lock.json').write_text('{"fixed":true}\n')
@@ -946,8 +952,7 @@ assert sys.argv[1:] == ['audit', 'fix', '--package-lock-only'], sys.argv
         self.assertEqual(self.head(), revision)
         gh = MaintenanceGitHub(main=lambda: 'f' * 40)
         with self.assertRaisesRegex(ValueError, 'current main'):
-            release.fix(gh, self.root, self.head(), 'owner/app', {'audit': ['audit']}, self.artifact)
-        self.assertFalse(self.artifact.exists())
+            release.fix(gh, self.root, self.head(), 'owner/app', {'audit': ['audit']})
 
     def publisher_release(self, ref, sha256, *, immutable=True, template=release.TEMPLATE, deploy=release.DEPLOY):
         data = json.dumps({'ref': ref, 'sha256': sha256, 'template': hashlib.sha256(template.encode()).hexdigest(),
@@ -1083,9 +1088,10 @@ class BaseImageTests(unittest.TestCase):
         self.assertTrue(all(command.startswith('python3 .release/deploy.py ') for command in commands))
         self.assertNotIn(release.LEGACY_CALLER, release.TEMPLATE)
 
-    def test_write_tokens_never_share_a_job_with_installs_builds_or_dependency_code(self):
-        for workflow in [release.TEMPLATE, *(Path(release.__file__).parent / '.github/workflows').glob('*.yml')]:
-            text = workflow if isinstance(workflow, str) else workflow.read_text()
+    def test_publisher_write_tokens_never_share_a_job_with_installs_builds_or_dependency_code(self):
+        # Application jobs run on a guest they administer, so only this repository's hosted jobs split tokens.
+        for workflow in (Path(release.__file__).parent / '.github/workflows').glob('*.yml'):
+            text = workflow.read_text()
             jobs = re.split(r'^  (?=[\w-]+:\n)', text.split('\njobs:\n', 1)[1], flags=re.M)[1:]
             for job in jobs:
                 name = job.split(':', 1)[0]

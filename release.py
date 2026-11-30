@@ -56,13 +56,17 @@ SAFE_ENV = {'DO_NOT_TRACK': '1', 'NEXT_TELEMETRY_DISABLED': '1', 'ASTRO_TELEMETR
             'DOCKER_BUILD_SUMMARY': 'false', 'DOCKER_BUILD_RECORD_UPLOAD': 'false', 'CI': 'true'}
 
 # Every application commits this workflow byte for byte; its only pin is .release/deploy.py.
+# Public sources keep GitHub's hosted runners. Private repositories have no hosted minutes or artifact storage, so they
+# run on the owner's self-hosted `ci-web` guest (servers inventory `builders`), and each job verifies and publishes in
+# one checkout without passing artifacts. A job there administers the guest, so splitting jobs would isolate no token.
+HOSTED_REPOSITORIES = ('xmanatee/focus', 'xmanatee/pub')
 TEMPLATE = '''\
 name: Web release
 on:
   push:
     branches: [main]
   schedule:
-    - cron: '17 5 * * *'
+    - cron: '17 5 * * 1'
     - cron: '47 4 * * 1'
   workflow_dispatch:
 permissions:
@@ -72,12 +76,13 @@ concurrency:
   group: web-release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  plan:
+  release:
     if: github.ref == 'refs/heads/main' && github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    outputs:
-      published: ${{ steps.status.outputs.published }}
+    runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -86,34 +91,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py status
-  verify:
-    needs: plan
-    if: needs.plan.outputs.published != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - name: Initialize declared build submodules
+        if: steps.status.outputs.published != 'true'
         run: python3 .release/deploy.py checkout-inputs
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        if: steps.status.outputs.published != 'true'
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
       - uses: astral-sh/setup-uv@56618cab7a58e3efc9b282dd3de75bbf1075db9b
+        if: steps.status.outputs.published != 'true'
         with:
           version: '0.13.1'
           enable-cache: false
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: |
-            ~/.npm
-            ~/.local/share/pnpm/store
-            ~/.cache/app-releases/tools
-          key: release-tools-${{ runner.os }}-${{ hashFiles('.nvmrc', '**/package-lock.json', '**/pnpm-lock.yaml') }}
-          restore-keys: release-tools-${{ runner.os }}-
       - name: Qualify committed source
+        if: steps.status.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -124,39 +116,19 @@ jobs:
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL }}
         run: python3 .release/deploy.py verify --artifact "$RUNNER_TEMP/artifact"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: qualified-app
-          path: ${{ runner.temp }}/artifact/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 1
-  publish:
-    needs: [plan, verify]
-    if: needs.plan.outputs.published != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: qualified-app
-          path: ${{ runner.temp }}/artifact
       - name: Publish the verified artifact
+        if: steps.status.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py publish --artifact "$RUNNER_TEMP/artifact"
   audit:
-    if: github.ref == 'refs/heads/main' && github.event.schedule == '17 5 * * *'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      tree: ${{ steps.fix.outputs.tree }}
+    if: github.ref == 'refs/heads/main' && github.event.schedule == '17 5 * * 1'
+    runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -171,15 +143,6 @@ jobs:
         with:
           version: '0.13.1'
           enable-cache: false
-      # Freshly resolved dependencies run here, so this job never saves into the cache verify jobs restore.
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: |
-            ~/.npm
-            ~/.local/share/pnpm/store
-            ~/.cache/app-releases/tools
-          key: release-tools-${{ runner.os }}-${{ hashFiles('.nvmrc', '**/package-lock.json', '**/pnpm-lock.yaml') }}
-          restore-keys: release-tools-${{ runner.os }}-
       - id: audit
         name: Audit committed dependencies, static standards and publisher adoption
         continue-on-error: true
@@ -187,18 +150,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py audit
       - id: fix
-        name: Resolve a lockfile-only security fix
+        name: Commit a lockfile-only security fix locally
         if: steps.audit.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .release/deploy.py fix --artifact "$RUNNER_TEMP/fix"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: steps.fix.outcome == 'success'
-        with:
-          name: security-fix
-          path: ${{ runner.temp }}/fix/
-          if-no-files-found: error
-          retention-days: 1
+        run: python3 .release/deploy.py fix
       - name: Qualify the fixed lockfile
         if: steps.fix.outcome == 'success'
         env:
@@ -211,30 +167,15 @@ jobs:
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL }}
         run: python3 .release/deploy.py verify --artifact "$RUNNER_TEMP/qualified"
-  security-fix:
-    needs: audit
-    if: needs.audit.outputs.tree != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: security-fix
-          path: ${{ runner.temp }}/fix
       - name: Fast-forward main to the qualified lockfile and request its release
+        if: steps.fix.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
-          FIX_TREE: ${{ needs.audit.outputs.tree }}
-        run: python3 .release/deploy.py apply-fix --artifact "$RUNNER_TEMP/fix" --tree "$FIX_TREE"
+          FIX_TREE: ${{ steps.fix.outputs.tree }}
+        run: python3 .release/deploy.py apply-fix --tree "$FIX_TREE"
   refresh:
     if: github.ref == 'refs/heads/main' && github.event.schedule == '47 4 * * 1'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
     timeout-minutes: 5
     permissions:
       contents: write
@@ -656,6 +597,8 @@ def conform_release(config):
         issues.append('.release/config.json audit must name the dependency audit command')
     if not isinstance(config.get('browserEvents', False), bool):
         issues.append('.release/config.json browserEvents must be a boolean')
+    if bool(config.get('allowPublicSource')) != (config.get('repository') in HOSTED_REPOSITORIES):
+        issues.append('Public sources, and only they, must be listed in the publisher HOSTED_REPOSITORIES')
     return issues + conform_health(config)
 
 
@@ -932,15 +875,15 @@ def verify(root, revision, repository, config, output, *, local=True):
         'config': config, 'policy': POLICY, 'files': files}) + '\n')
 
 
-# Executed on an existing native amd64 host. It reads only that host's registry identity;
-# neither the local GitHub session nor provider build secrets are transmitted.
+# Executed on the qualification host: the publishing Docker daemon, natively or through its amd64 emulation, or a
+# configured native host. Remotely it reads only that host's registry identity; neither the local GitHub session nor
+# provider build secrets are transmitted.
 ACCEPT = r'''
-import hashlib,json,os,pathlib,platform,signal,subprocess,sys,tempfile,time,urllib.request,uuid
+import hashlib,json,os,pathlib,signal,subprocess,sys,tempfile,time,urllib.request,uuid
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs): return None
 client=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
 image,checks=sys.argv[1],json.loads(sys.argv[2])
-assert platform.machine()=='x86_64', 'Native amd64 qualification is required'
 for sig in (signal.SIGTERM,signal.SIGHUP): signal.signal(sig,lambda *_: sys.exit(143))
 name='app-acceptance-'+uuid.uuid4().hex
 with tempfile.TemporaryDirectory(prefix='app-acceptance-') as private:
@@ -986,9 +929,11 @@ def qualify(image, checks, remote):
         command = shlex.join(['sudo', '-n', 'python3', '-c', ACCEPT, image, checks])
         run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', remote, command])
     else:
+        # An arm64 daemon runs the linux/amd64 image through its emulation (Rosetta in the CI guest); the edge
+        # deployment gate repeats the same byte checks natively before a release serves traffic.
         architecture = run(['docker', 'version', '--format', '{{.Server.Arch}}'], capture=True).decode().strip()
-        if architecture != 'amd64':
-            raise ValueError('Set RELEASE_QUALIFIER to a native amd64 host; CPU emulation is not used')
+        if architecture not in ('amd64', 'arm64'):
+            raise ValueError('Qualification needs an amd64 or arm64 Docker daemon, or RELEASE_QUALIFIER')
         run(['python3', '-c', ACCEPT, image, checks])
 
 
@@ -1113,7 +1058,7 @@ def publish(gh, repository, revision, config, output, qualifier):
                  '--label', 'org.opencontainers.image.revision=' + revision, context], env=environment)
             image = config['image'] + '@' + json.loads(metadata.read_text())['containerimage.digest']
             require_private_package(gh, repository, config, published=True)
-            # The native CI worker uses its temporary publisher config for the pull.
+            # The local qualification uses the temporary publisher config for the pull.
             if not qualifier:
                 os.environ['DOCKER_CONFIG'] = environment['DOCKER_CONFIG']
             require(conform_health(config))
@@ -1159,7 +1104,7 @@ def publish(gh, repository, revision, config, output, qualifier):
 
 
 def admit(root):
-    """Queue local heavy work behind the monorepo's single admission lock; hosted runners are dedicated."""
+    """Queue local heavy work behind the monorepo's single admission lock; CI runners are dedicated machines."""
     if os.environ.get('GITHUB_ACTIONS') or os.environ.get('HEAVY_ADMITTED'):
         return
     heavy = next((parent / 'tools/heavy' for parent in root.parents if (parent / 'tools/heavy').is_file()), None)
@@ -1216,11 +1161,11 @@ def lockfile_path(root, config):
     return project, manager.group(1), str((project / LOCKFILES[manager.group(1)]).relative_to(root.resolve()))
 
 
-def fix(gh, root, revision, repository, config, artifact):
+def fix(gh, root, revision, repository, config):
     """Resolve a lockfile-only security fix and commit it locally, before any dependency code runs.
 
-    This runs without write credentials. The commit is qualified by the separate verify step, and only
-    apply-fix, which installs and builds nothing, may push the resulting tree.
+    The package manager runs without credentials. The verify step then qualifies this commit, and only
+    apply-fix, which installs and builds nothing, may push its recorded tree.
     """
     current_main(gh, root, revision, repository)
     project, name, lockfile = lockfile_path(root, config)
@@ -1249,31 +1194,29 @@ def fix(gh, root, revision, repository, config, artifact):
     except RuntimeError:
         raise ValueError('The lockfile-only fix does not satisfy the audit; make a reviewed dependency change') from None
     fixed = commit_as_bot(root, [lockfile], 'Apply lockfile-only security fixes')
-    artifact.mkdir(parents=True, exist_ok=False)
-    shutil.copyfile(root / lockfile, artifact / Path(lockfile).name)
     tree = git(root, 'rev-parse', fixed + '^{tree}')
     output('tree', tree)
     print(f'Committed {fixed[:12]} (tree {tree[:12]}) locally; qualify it before apply-fix pushes it.', flush=True)
 
 
-def apply_fix(gh, root, revision, repository, config, artifact, tree):
-    """Fast-forward main to the qualified lockfile-only fix; nothing is installed or built here."""
+def apply_fix(gh, root, revision, repository, config, tree):
+    """Fast-forward main to the qualified lockfile-only fix commit in this checkout; nothing is installed or built here."""
     if not re.fullmatch('[0-9a-f]{40}', tree or ''):
         raise ValueError('apply-fix needs the qualified fix tree')
-    current_main(gh, root, revision, repository)
+    if git(root, 'status', '--porcelain'):
+        raise ValueError('Automatic commits start from a clean checkout')
+    parents = git(root, 'rev-list', '--parents', '--max-count=1', revision).split()[1:]
+    if len(parents) != 1 or parents[0] != gh.api(f'repos/{repository}/commits/main')['sha']:
+        raise ValueError('Automatic commits apply only to the current main')
     _, _, lockfile = lockfile_path(root, config)
-    files = list(artifact.iterdir())
-    if [path.name for path in files] != [Path(lockfile).name] or files[0].is_symlink() or not files[0].is_file():
-        raise ValueError(f'The fix artifact must hold only {Path(lockfile).name}')
-    shutil.copyfile(files[0], root / lockfile)
-    if changed_paths(root) != {lockfile}:
-        raise ValueError('The fix artifact does not change exactly ' + lockfile)
-    fixed = commit_as_bot(root, [lockfile], 'Apply lockfile-only security fixes')
-    if git(root, 'rev-parse', fixed + '^{tree}') != tree:
-        raise ValueError('The fix artifact differs from the qualified fix')
-    push_main(root, repository, gh.token, fixed)
+    if (git(root, 'diff', '--name-only', parents[0], revision).splitlines() != [lockfile]
+            or git(root, 'log', '-1', '--format=%an <%ae>', revision) != f'{BOT[0]} <{BOT[1]}>'):
+        raise ValueError('The fix commit must be the publisher changing exactly ' + lockfile)
+    if git(root, 'rev-parse', revision + '^{tree}') != tree:
+        raise ValueError('The fix commit differs from the qualified fix')
+    push_main(root, repository, gh.token, revision)
     dispatch(gh, repository, Path(WORKFLOW).name)
-    print(f'Pushed {fixed[:12]} to main and requested its release.', flush=True)
+    print(f'Pushed {revision[:12]} to main and requested its release.', flush=True)
 
 
 def latest_publisher(gh):
@@ -1463,7 +1406,7 @@ def main():
         return refresh_base(GitHub(), Path(__file__).resolve().parent)
     if options.operation == 'apply-base':
         return apply_base(GitHub(), Path(__file__).resolve().parent, options.base)
-    if options.operation in ('verify', 'publish', 'fix', 'apply-fix') and options.artifact is None:
+    if options.operation in ('verify', 'publish') and options.artifact is None:
         raise ValueError('--artifact is required')
     if not options.qualifier and not os.environ.get('GITHUB_ACTIONS'):
         settings = Path.home() / '.config/app-releases/config.json'
@@ -1494,9 +1437,9 @@ def main():
     if options.operation == 'refresh':
         return refresh(gh, root, revision, repository)
     if options.operation == 'fix':
-        return fix(gh, root, revision, repository, config, options.artifact.resolve())
+        return fix(gh, root, revision, repository, config)
     if options.operation == 'apply-fix':
-        return apply_fix(gh, root, revision, repository, config, options.artifact.resolve(), options.tree)
+        return apply_fix(gh, root, revision, repository, config, options.tree)
     require_private_package(gh, repository, config)
     done = completed(gh, repository, revision, config)
     if options.operation == 'status':
@@ -1515,8 +1458,6 @@ def main():
         else:
             publish(gh, repository, revision, config, options.artifact.resolve(), options.qualifier)
     else:
-        if not options.qualifier and platform.machine() not in ('x86_64', 'AMD64'):
-            raise ValueError('Set RELEASE_QUALIFIER to the existing native amd64 qualification host')
         artifacts = CACHE / 'verified' / repository
         artifacts.mkdir(parents=True, exist_ok=True)
         verified = artifacts / revision
