@@ -49,6 +49,8 @@ ACTIONLINT = {
     ('Linux', 'aarch64'): ('linux_arm64', '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'),
     ('Linux', 'x86_64'): ('linux_amd64', '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'),
 }
+# Application checks and lockfile fixes on the 4-CPU CI guest take up to ~10 minutes (Sups); jobs stop at 60.
+CHECK_TIMEOUT = 1800
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'app-releases'
 SAFE_ENV = {'DO_NOT_TRACK': '1', 'NEXT_TELEMETRY_DISABLED': '1', 'ASTRO_TELEMETRY_DISABLED': '1',
             'STORYBOOK_DISABLE_TELEMETRY': '1', 'DOTNET_CLI_TELEMETRY_OPTOUT': '1',
@@ -855,7 +857,7 @@ def verify(root, revision, repository, config, output, *, local=True):
         install = ['ci'] if Path(manager[0]).name == 'npm' else ['install', '--frozen-lockfile']
         run([*manager, *install], cwd=project, env=environment)
         for command in [config.get('check', 'check'), *config.get('checks', [])]:
-            run([*manager, 'run', command], cwd=project, env=environment, timeout=600)
+            run([*manager, 'run', command], cwd=project, env=environment, timeout=CHECK_TIMEOUT)
         run([*manager, *config['audit']], cwd=project, env=environment, timeout=180)
         for command in config.get('beforeBuild', []):
             run([*manager, *command], cwd=project, env=environment)
@@ -1182,7 +1184,7 @@ def fix(gh, root, revision, repository, config):
         raise ValueError('The committed dependencies pass their audit; correct the standards the audit reported')
     # The release-age cooldown in the committed manager configuration governs which versions resolve.
     run([*manager, *(['audit', 'fix', '--package-lock-only'] if name == 'npm' else ['audit', '--fix=update'])],
-        cwd=project, env=environment, timeout=600)
+        cwd=project, env=environment, timeout=CHECK_TIMEOUT)
     changed = changed_paths(root)
     if changed - {lockfile}:
         raise ValueError('The security fix changes more than the lockfile; make a reviewed change: '

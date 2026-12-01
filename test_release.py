@@ -511,6 +511,11 @@ class ToolCacheTests(unittest.TestCase):
         self.assertNotRegex(release.TEMPLATE, r'upload-artifact|download-artifact|actions/cache|needs:')
         self.assertEqual(re.findall(r"cron: '([^']+)'", release.TEMPLATE), ['17 5 * * 1', '47 4 * * 1'])
 
+    def test_checks_outlast_the_slowest_guest_suite_within_the_job(self):
+        self.assertEqual(release.CHECK_TIMEOUT, 1800)
+        self.assertEqual(len(re.findall(r'timeout=CHECK_TIMEOUT', Path(release.__file__).read_text())), 2)
+        self.assertLess(release.CHECK_TIMEOUT, 60 * 60)
+
     def test_ci_checks_out_only_declared_build_submodules(self):
         self.assertNotIn('submodules: true', release.TEMPLATE)
         self.assertEqual(release.TEMPLATE.count('run: python3 .release/deploy.py checkout-inputs'), 2)
