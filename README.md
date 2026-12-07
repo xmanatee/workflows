@@ -120,8 +120,8 @@ only for hosts listed in the servers inventory.
 
 The publisher scans committed source for secrets, runs `check`, preserves the app's
 dependency/license/SBOM gates, builds once, checks required output and hashes the
-artifact. It builds a copy-only amd64 image from a pinned nginx base, runs the
-exact digest as linux/amd64, and scans high/critical fixable vulnerabilities before
+artifact. It builds a copy-only amd64 image on a pinned nginx base whose Alpine
+packages are upgraded afresh on every publish, runs the exact digest as linux/amd64, and scans high/critical fixable vulnerabilities before
 publishing. Failed qualification never becomes a deployable release. Images must
 be private. Provider build credentials stay local or in the existing GitHub secrets.
 This repository scans the pinned base daily and weekly moves it to the newest

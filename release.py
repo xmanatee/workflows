@@ -964,7 +964,10 @@ def image_context(output, context, immutable_directories=()):
         raise ValueError('Immutable directories must name existing top-level static output directories')
     context.mkdir()
     shutil.copyfile(output / 'nginx.conf', context / 'nginx.conf')
-    lines = [f'FROM {BASE}', 'COPY nginx.conf /etc/nginx/nginx.conf']
+    # The nginx base lags Alpine's security fixes; the upgraded stage is rebuilt on every publish (see
+    # --no-cache-filter) so each image takes the current fixes, and the vulnerability scan still gates it.
+    lines = [f'FROM {BASE} AS upgraded', 'RUN apk upgrade --no-cache --no-interactive', 'FROM upgraded',
+             'COPY nginx.conf /etc/nginx/nginx.conf']
     entries = sorted((output / 'site').iterdir())
     groups = [[path] for path in entries if path.is_dir()]
     files = [path for path in entries if not path.is_dir()]
@@ -1055,6 +1058,7 @@ def publish(gh, repository, revision, config, output, qualifier):
             tag = config['image'] + ':sha-' + revision
             metadata = private / 'build.json'
             run(['docker', 'buildx', 'build', '--platform', 'linux/amd64', '--push', '--provenance=false',
+                 '--no-cache-filter', 'upgraded',
                  '--tag', tag, '--metadata-file', metadata, '--file', dockerfile, '--label',
                  'org.opencontainers.image.source=https://github.com/' + repository,
                  '--label', 'org.opencontainers.image.revision=' + revision, context], env=environment)
