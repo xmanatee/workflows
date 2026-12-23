@@ -820,30 +820,57 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn('.release/deploy.py must be the publisher deploy command with only its REF and SHA256 pin', self.commit())
         self.assertEqual(release.deploy_pin(release.deploy_command('c' * 40, 'd' * 64)), ('c' * 40, 'd' * 64))
 
-    def test_adopt_pins_the_pushed_publisher_and_replaces_the_retired_caller(self):
-        self.write('.github/workflows/ci.yml', f'jobs:\n  release:\n    uses: {release.LEGACY_CALLER}@abc\n')
-        self.write('.github/workflows/pages.yml', 'jobs: {}\n')
-        self.write('.release/config.json', json.dumps({'repository': 'owner/app', 'audit': ['audit']}))
-        (self.root / release.WORKFLOW).unlink()
+    def adopt(self, targets, applications=None):
         publisher = Path(release.__file__).resolve().parent
+        real_git, real_run = release.git, release.run
         def git(root, *args):
-            if args[:2] == ('status', '--porcelain'):
-                return ''
-            if args == ('rev-parse', 'HEAD'):
-                return 'e' * 40
-            raise AssertionError(args)
+            if root != publisher:
+                return real_git(root, *args)
+            return {'status': '', 'rev-parse': 'e' * 40}[args[0]]
         def run(args, capture=False, **kwargs):
-            if args[3:5] == ['show', 'HEAD:release.py']:
-                return Path(release.__file__).read_bytes()
-            self.assertEqual(args[3:], ['merge-base', '--is-ancestor', 'e' * 40, 'origin/main'])
-        with patch.object(release, 'git', side_effect=git), patch.object(release, 'run', side_effect=run):
-            release.adopt([self.root])
+            if args[2] != publisher:
+                return real_run(args, capture=capture, **kwargs)
+            return Path(release.__file__).read_bytes() if args[3] == 'show' else b''
+        everywhere = release.adopt_everywhere
+        with patch.object(release, 'git', side_effect=git), patch.object(release, 'run', side_effect=run), \
+                patch.object(release, 'adopt_everywhere', side_effect=lambda _, *pin: everywhere(applications, *pin)):
+            release.adopt(targets)
+
+    def test_adopt_wires_a_working_tree_to_the_pushed_publisher(self):
+        (self.root / release.WORKFLOW).unlink()
+        self.adopt([self.root])
         self.assertEqual(release.deploy_pin((self.root / '.release/deploy.py').read_text()),
-                         ('e' * 40, release.digest(publisher / 'release.py')))
+                         ('e' * 40, release.digest(Path(release.__file__))))
         self.assertEqual((self.root / release.WORKFLOW).read_text(), release.TEMPLATE)
-        self.assertFalse((self.root / '.github/workflows/ci.yml').exists())
-        self.assertTrue((self.root / '.github/workflows/pages.yml').exists())
-        self.assertEqual(json.loads((self.root / '.release/config.json').read_text()), {'repository': 'owner/app'})
+
+    def test_adopt_without_targets_updates_every_main_or_none_and_leaves_checkouts_alone(self):
+        self.write('.release/config.json', '{}')
+        self.commit()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        applications = Path(directory.name) / 'applications'
+        origins, commits = {}, {}
+        identity = {f'GIT_{role}_{key}': 'fixture@example.invalid' for role in ('AUTHOR', 'COMMITTER') for key in ('NAME', 'EMAIL')}
+        self.enterContext(patch.dict(release.os.environ, identity))
+        for name in ('first', 'second'):
+            origins[name] = Path(directory.name) / (name + '.git')
+            release.run(['git', 'clone', '--quiet', '--bare', self.root, origins[name]])
+            release.run(['git', 'clone', '--quiet', origins[name], applications / name])
+            (applications / name / 'unfinished').write_text('work')
+            commits[name] = release.git(origins[name], 'rev-parse', 'main')
+        with patch.object(release, 'conform_static', side_effect=lambda root, config: ['broken'] if root.name == 'second' else []), \
+                self.assertRaisesRegex(ValueError, 'second: broken'):
+            self.adopt([], applications)
+        self.assertEqual({name: release.git(origin, 'rev-parse', 'main') for name, origin in origins.items()}, commits)
+        with patch.object(release, 'conform_static', return_value=[]):
+            self.adopt([], applications)
+            adopted = {name: release.git(origin, 'rev-parse', 'main') for name, origin in origins.items()}
+            self.adopt([], applications)
+        for name, origin in origins.items():
+            self.assertEqual(release.git(origin, 'rev-parse', 'main~1'), commits[name])
+            self.assertEqual(release.git(origin, 'rev-parse', 'main'), adopted[name])
+            self.assertEqual(release.deploy_pin(release.git(origin, 'show', 'main:.release/deploy.py'))[0], 'e' * 40)
+            self.assertEqual(release.git(applications / name, 'rev-parse', 'HEAD'), commits[name])
 
 
 class MaintenanceGitHub:

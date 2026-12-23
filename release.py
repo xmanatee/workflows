@@ -1068,6 +1068,8 @@ def publish(gh, repository, revision, config, output, qualifier):
                  'org.opencontainers.image.source=https://github.com/' + repository,
                  '--label', 'org.opencontainers.image.revision=' + revision, context], env=environment)
             image = config['image'] + '@' + json.loads(metadata.read_text())['containerimage.digest']
+            # The registry holds the release; a builder that kept every local copy would fill its disk.
+            subprocess.run(['docker', 'image', 'rm', tag], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             require_private_package(gh, repository, config, published=True)
             # The local qualification uses the temporary publisher config for the pull.
             if not qualifier:
@@ -1232,7 +1234,7 @@ def adoptable_publisher(gh, root, revision, *, fetch=download_publisher):
             or hashlib.sha256(repin(command, '{ref}', '{sha256}').encode()).hexdigest() != manifest['deploy']):
         raise ValueError(f'Owner action needed: publisher {ref[:12]} changes the CI template or deploy command, which '
                          'GITHUB_TOKEN cannot commit. From a committed, pushed publisher checkout run '
-                         'python3 release.py adopt <application>, then review and push the application.')
+                         'python3 release.py adopt.')
     if hashlib.sha256(fetch(ref)).hexdigest() != manifest['sha256']:
         raise ValueError('Publisher release checksum mismatch')
     return ref, manifest['sha256']
@@ -1255,7 +1257,7 @@ def refresh(gh, root, revision, repository, *, fetch=download_publisher):
 
 
 def adopt(targets):
-    """Point applications at this committed, pushed publisher and install the CI template (no commit)."""
+    """Adopt this committed, pushed publisher: in the given working trees without a commit, or on main of every application."""
     publisher = Path(__file__).resolve().parent
     if git(publisher, 'status', '--porcelain', '--', 'release.py'):
         raise ValueError('Commit the publisher before applications adopt it')
@@ -1268,19 +1270,44 @@ def adopt(targets):
     except RuntimeError:
         raise ValueError('Push the publisher to main first; applications download it from GitHub') from None
     for target in targets:
-        root = target.resolve()
-        (root / '.release/deploy.py').write_text(deploy_command(ref, sha256))
-        workflows = root / '.github/workflows'
-        workflows.mkdir(parents=True, exist_ok=True)
-        for legacy in [*workflows.glob('*.yml'), *workflows.glob('*.yaml')]:
-            if LEGACY_CALLER in legacy.read_text() and legacy != root / WORKFLOW:
-                legacy.unlink()
-        (root / WORKFLOW).write_text(TEMPLATE)
-        settings = root / '.release/config.json'
-        config = json.loads(settings.read_text())
-        if config.pop('audit', None) is not None:
-            settings.write_text(json.dumps(config, indent=2, ensure_ascii=False) + '\n')
-        print(f'{root.name}: publisher {ref[:12]}; review and commit .release/deploy.py and .github/workflows', flush=True)
+        wire(target.resolve(), ref, sha256)
+        print(f'{target.resolve().name}: publisher {ref[:12]}; review and commit .release/deploy.py and .github/workflows', flush=True)
+    if not targets:
+        adopt_everywhere(publisher.parent, ref, sha256)
+
+
+def wire(root, ref, sha256):
+    (root / '.release/deploy.py').write_text(deploy_command(ref, sha256))
+    (root / WORKFLOW).parent.mkdir(parents=True, exist_ok=True)
+    (root / WORKFLOW).write_text(TEMPLATE)
+
+
+def adopt_everywhere(applications, ref, sha256):
+    """Commit this publisher to main of every application checked out beside it, or to none.
+
+    A checkout only names its repository: it can hold unfinished work, so the change is made in a fresh clone.
+    """
+    with tempfile.TemporaryDirectory(prefix='publisher-adoption-') as temporary:
+        changed, issues = [], []
+        for command in sorted(applications.glob('*/.release/deploy.py')):
+            if not deploy_pin(command.read_text()):
+                continue
+            checkout, clone = command.parents[1], Path(temporary) / command.parents[1].name
+            run(['git', 'clone', '--quiet', '--depth', '1', '--branch', 'main', git(checkout, 'remote', 'get-url', 'origin'), clone])
+            wire(clone, ref, sha256)
+            if not changed_paths(clone):
+                continue
+            git(clone, 'add', '--', '.release/deploy.py', WORKFLOW)
+            git(clone, 'commit', '--quiet', '-m', f'Adopt publisher {ref[:12]}')
+            config = json.loads((clone / '.release/config.json').read_text())
+            issues += [f'{clone.name}: {issue}' for issue in conform_static(clone, config) + conform_repository(clone, 'HEAD')]
+            changed.append(clone)
+        require(issues)
+        for clone in changed:
+            git(clone, 'push', '--quiet', 'origin', 'HEAD:main')
+            print(f'{clone.name}: adopted publisher {ref[:12]} on main; its checkout is behind until it pulls', flush=True)
+        if not changed:
+            print('Every application has adopted this publisher.', flush=True)
 
 
 def main():
@@ -1289,7 +1316,7 @@ def main():
     parser.add_argument('operation', nargs='?', default='deploy', choices=[
         'deploy', 'status', 'verify', 'deploy-backend', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'checkout-inputs',
         'template', 'adopt'])
-    parser.add_argument('targets', nargs='*', type=Path, help='application roots for adopt')
+    parser.add_argument('targets', nargs='*', type=Path, help='application roots for adopt; none means every application')
     parser.add_argument('--root', type=Path, default=Path.cwd())
     parser.add_argument('--artifact', type=Path)
     parser.add_argument('--qualifier', default=os.environ.get('RELEASE_QUALIFIER'))

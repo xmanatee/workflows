@@ -37,10 +37,12 @@ command digests). The daily `refresh` step adopts the newest such release that
 descends from the current pin and whose template and deploy-command digests match
 the application's committed files, by committing the two pin lines to `main` as
 `github-actions[bot]`, then dispatches the release. `GITHUB_TOKEN` cannot change
-workflow files, so a release that changes either fails `refresh`
-with an owner-action message: `python3 release.py adopt <app>...` from a committed,
-pushed checkout of this repository writes the pin and template into each application;
-review and commit them there.
+workflow files, so a release that changes either fails `refresh` everywhere. Such a change is
+finished only when `python3 release.py adopt`, run from the pushed checkout, has put it on
+main of every application checked out beside this repository; it checks all of them first,
+works in fresh clones and pushes to all or none. `adopt <directory>...` instead edits those
+working trees, for an application that must change in the same commit. A commit that leaves
+`release.py` alone publishes nothing; any other rebuilds every application, so batch them.
 
 ## Standards
 

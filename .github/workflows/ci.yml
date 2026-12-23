@@ -60,6 +60,12 @@ jobs:
           fi
           python3 -c 'import pathlib, release, sys; sys.stdout.write(release.publisher_manifest(sys.argv[1], pathlib.Path("release.py").read_bytes()))' \
             "$GITHUB_SHA" > "$RUNNER_TEMP/publisher.json"
+          # Every application rebuilds for a new publisher, so documentation and test changes release none.
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern publisher.json --output "$RUNNER_TEMP/latest.json"
+          if [ "$(jq -r .sha256 "$RUNNER_TEMP/latest.json")" = "$(jq -r .sha256 "$RUNNER_TEMP/publisher.json")" ]; then
+            echo 'release.py is unchanged since the latest publisher release'
+            exit 0
+          fi
           gh release create "$tag" "$RUNNER_TEMP/publisher.json" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Publisher ${GITHUB_SHA:0:12}" --notes 'Verified publisher; applications adopt it weekly.' --draft --latest=false
+            --title "Publisher ${GITHUB_SHA:0:12}" --notes 'Verified publisher; applications adopt it daily.' --draft --latest=false
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
