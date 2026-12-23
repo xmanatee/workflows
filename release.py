@@ -4,7 +4,6 @@ import argparse
 import base64
 import fcntl
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 import hashlib
 import html.parser
 import io
@@ -33,10 +32,10 @@ WORKFLOW = '.github/workflows/web-release.yml'
 LEGACY_CALLER = 'xmanatee/workflows/.github/workflows/publish-static.yml'
 COOLDOWN_DAYS = 7
 BOT = ('github-actions[bot]', '41898282+github-actions[bot]@users.noreply.github.com')
-CREDENTIALS = ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'OPENAI_API_KEY', 'ELEVENLABS_API_KEY', 'HOL_UNLOCK_CODE')
-BASE = 'docker.io/library/nginx:1.30.7-alpine-slim@sha256:8c950211a641ec5b23f265450517001f6bcca533666120ebe36cb4cff3d00a55'
-TRIVY = 'ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c'
-TRIVY_DATABASES = ('mirror.gcr.io/aquasec/trivy-db:2', 'ghcr.io/aquasecurity/trivy-db:2')
+CREDENTIALS = ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'OPENAI_API_KEY', 'ELEVENLABS_API_KEY', 'HOL_UNLOCK_CODE',
+               'CONVEX_DEPLOY_KEY')
+# Jump serves every application with its own stock nginx; this one only qualifies a release's files and nginx.conf.
+NGINX = 'docker.io/library/nginx:1.30.7-alpine-slim@sha256:8c950211a641ec5b23f265450517001f6bcca533666120ebe36cb4cff3d00a55'
 LEAKS = {
     ('Darwin', 'arm64'): ('darwin_arm64', 'b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5'),
     ('Darwin', 'x86_64'): ('darwin_x64', 'dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709'),
@@ -119,6 +118,12 @@ jobs:
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
           OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL }}
         run: python3 .release/deploy.py verify --artifact "$RUNNER_TEMP/artifact"
+      - name: Deploy the verified backend before the site that calls it
+        if: steps.status.outputs.published != 'true' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
+        run: python3 .release/deploy.py deploy-backend
       - name: Publish the verified artifact
         if: steps.status.outputs.published != 'true' && github.ref == 'refs/heads/main'
         env:
@@ -582,6 +587,8 @@ def conform_release(config):
     issues = []
     if 'audit' in config:
         issues.append('Remove audit from .release/config.json; the publisher owns the dependency audit')
+    if not re.fullmatch(r'[a-z][a-z0-9:-]*', str(config.get('backend', 'none'))):
+        issues.append('.release/config.json backend must name the package script that deploys the backend')
     if not isinstance(config.get('browserEvents', False), bool):
         issues.append('.release/config.json browserEvents must be a boolean')
     if bool(config.get('allowPublicSource')) != (config.get('repository') in HOSTED_REPOSITORIES):
@@ -841,6 +848,32 @@ def audit(root, revision, config):
         gate_dependencies(manager, project, environment)
 
 
+def install(source, config, environment):
+    """Install the committed dependencies after their gate; return the pinned package manager and its project."""
+    project = safe_path(source, config['workingDirectory']) if config.get('workingDirectory') else source
+    manager = toolchain(source, environment, project)
+    gate_dependencies(manager, project, environment)
+    arguments = ['ci'] if Path(manager[0]).name == 'npm' else ['install', '--frozen-lockfile']
+    run([*manager, *arguments], cwd=project, env=environment)
+    return manager, project
+
+
+def deploy_backend(root, revision, config):
+    """Run the application's own backend deployment from committed source, before the site that calls it is published."""
+    script = config.get('backend')
+    if script is None:
+        return
+    key = os.environ.get('CONVEX_DEPLOY_KEY')
+    if not key:
+        raise ValueError('The backend deploys with CONVEX_DEPLOY_KEY, which this environment lacks; push main to release')
+    environment = {k: v for k, v in os.environ.items() if k not in CREDENTIALS} | SAFE_ENV
+    with tempfile.TemporaryDirectory(prefix='app-backend-') as temporary:
+        source = Path(temporary)
+        archive_source(root, revision, source, config.get('submodules', []), config.get('sourceInputs', []))
+        manager, project = install(source, config, environment)
+        run([*manager, 'run', script], cwd=project, env={**environment, 'CONVEX_DEPLOY_KEY': key})
+
+
 def verify(root, revision, repository, config, output, *, local=True):
     environment = {**os.environ, **config.get('environment', {}), **SAFE_ENV, 'SOURCE_REVISION': revision}
     # Verification never receives publisher credentials, including through gh's keychain.
@@ -868,11 +901,7 @@ def verify(root, revision, repository, config, output, *, local=True):
                 value = run(['gh', 'variable', 'get', name, '--repo', repository], capture=True).decode().strip()
                 if value:
                     environment[name] = value
-        project = safe_path(source, config['workingDirectory']) if config.get('workingDirectory') else source
-        manager = toolchain(source, environment, project)
-        gate_dependencies(manager, project, environment)
-        install = ['ci'] if Path(manager[0]).name == 'npm' else ['install', '--frozen-lockfile']
-        run([*manager, *install], cwd=project, env=environment)
+        manager, project = install(source, config, environment)
         for command in [config.get('check', 'check'), *config.get('checks', [])]:
             run([*manager, 'run', command], cwd=project, env=environment, timeout=CHECK_TIMEOUT)
         for command in config.get('beforeBuild', []):
@@ -893,15 +922,15 @@ def verify(root, revision, repository, config, output, *, local=True):
         'config': config, 'policy': POLICY, 'files': files}) + '\n')
 
 
-# Executed on the qualification host: the publishing Docker daemon, natively or through its amd64 emulation, or a
-# configured native host. Remotely it reads only that host's registry identity; neither the local GitHub session nor
+# Executed on the qualification host: the publishing Docker daemon or a configured one. The release image holds files only
+# and never runs; a stock nginx serves them. Remotely it reads only that host's registry identity; neither the local GitHub session nor
 # provider build secrets are transmitted.
 ACCEPT = r'''
 import hashlib,json,os,pathlib,signal,subprocess,sys,tempfile,time,urllib.request,uuid
 class NoRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,*args,**kwargs): return None
 client=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
-image,checks=sys.argv[1],json.loads(sys.argv[2])
+image,server,checks=sys.argv[1],sys.argv[2],json.loads(sys.argv[3])
 for sig in (signal.SIGTERM,signal.SIGHUP): signal.signal(sig,lambda *_: sys.exit(143))
 name='app-acceptance-'+uuid.uuid4().hex
 with tempfile.TemporaryDirectory(prefix='app-acceptance-') as private:
@@ -916,7 +945,13 @@ with tempfile.TemporaryDirectory(prefix='app-acceptance-') as private:
   else:
    env=os.environ.copy()
   run(['docker','pull','--platform','linux/amd64',image])
-  run(['docker','run','--platform','linux/amd64','--name',name,'--detach','--publish','127.0.0.1::80',image],capture=True)
+  run(['docker','create','--platform','linux/amd64','--name',name+'-files','--entrypoint','/none',image],capture=True)
+  run(['docker','create','--name',name,'--publish','127.0.0.1::80',server],capture=True)
+  run(['docker','cp',name+'-files:/usr/share/nginx/html',private+'/html'])
+  run(['docker','cp',name+'-files:/etc/nginx/nginx.conf',private+'/nginx.conf'])
+  run(['docker','cp',private+'/html/.',name+':/usr/share/nginx/html'])
+  run(['docker','cp',private+'/nginx.conf',name+':/etc/nginx/nginx.conf'])
+  run(['docker','start',name],capture=True)
   port=run(['docker','port',name,'80/tcp'],True).decode().strip().rsplit(':',1)[1]
   for check in checks:
    request=urllib.request.Request('http://127.0.0.1:'+port+check['path'],headers={'Host':check.get('host','localhost')})
@@ -933,7 +968,7 @@ with tempfile.TemporaryDirectory(prefix='app-acceptance-') as private:
    assert hashlib.sha256(data).hexdigest()==check['sha256'], 'Runtime response differs from verified build: '+check['path']
   run(['docker','exec',name,'nginx','-t'])
  finally:
-  subprocess.run(['docker','rm','--force',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  subprocess.run(['docker','rm','--force',name,name+'-files'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
   if not existed:
    subprocess.run(['docker','image','rm',image],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 '''
@@ -944,15 +979,10 @@ def qualify(image, checks, remote):
     if remote:
         if not re.fullmatch(r'[a-zA-Z0-9_.@:-]+', remote):
             raise ValueError('Invalid native qualification host')
-        command = shlex.join(['sudo', '-n', 'python3', '-c', ACCEPT, image, checks])
+        command = shlex.join(['sudo', '-n', 'python3', '-c', ACCEPT, image, NGINX, checks])
         run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', remote, command])
     else:
-        # An arm64 daemon runs the linux/amd64 image through its emulation (Rosetta in the CI guest); the edge
-        # deployment gate repeats the same byte checks natively before a release serves traffic.
-        architecture = run(['docker', 'version', '--format', '{{.Server.Arch}}'], capture=True).decode().strip()
-        if architecture not in ('amd64', 'arm64'):
-            raise ValueError('Qualification needs an amd64 or arm64 Docker daemon, or RELEASE_QUALIFIER')
-        run(['python3', '-c', ACCEPT, image, checks])
+        run(['python3', '-c', ACCEPT, image, NGINX, checks])
 
 
 def should_promote(revision, current_main):
@@ -980,10 +1010,7 @@ def image_context(output, context, immutable_directories=()):
         raise ValueError('Immutable directories must name existing top-level static output directories')
     context.mkdir()
     shutil.copyfile(output / 'nginx.conf', context / 'nginx.conf')
-    # The nginx base lags Alpine's security fixes; the upgraded stage is rebuilt on every publish (see
-    # --no-cache-filter) so each image takes the current fixes, and the vulnerability scan still gates it.
-    lines = [f'FROM {BASE} AS upgraded', 'RUN apk upgrade --no-cache --no-interactive', 'FROM upgraded',
-             'COPY nginx.conf /etc/nginx/nginx.conf']
+    lines = ['FROM scratch', 'COPY nginx.conf /etc/nginx/nginx.conf']
     entries = sorted((output / 'site').iterdir())
     groups = [[path] for path in entries if path.is_dir()]
     files = [path for path in entries if not path.is_dir()]
@@ -1006,44 +1033,7 @@ def image_context(output, context, immutable_directories=()):
             if path.is_dir() or group[0].name in immutable_directories:
                 os.utime(path, (0, 0))
         lines.append(f'COPY --link layers/{index}/ /')
-    lines.append('HEALTHCHECK --interval=15s --timeout=5s --retries=3 CMD wget -q --spider http://127.0.0.1/')
     return '\n'.join(lines) + '\n'
-
-
-def refresh_scanner_database(scanner, environment):
-    # Trivy tries its next repository only after a registry's temporary error, not after a failed download.
-    for attempt in range(1, 4):
-        for repository in TRIVY_DATABASES:
-            try:
-                return run([*scanner, '--download-db-only', '--db-repository', repository, '--no-progress',
-                            '--timeout', '5m'], env=environment)
-            except RuntimeError:
-                pass
-        time.sleep(attempt * 30)
-    raise RuntimeError('No repository served the vulnerability database. This is not a security finding; rerun the release.')
-
-
-def scan_image(image, private, environment):
-    # Export the selected digest once; the scanner gets no registry or Docker socket access.
-    archive = private / 'image.tar'
-    run(['docker', 'image', 'save', '--output', archive, image], env=environment)
-    archive.chmod(0o644)
-    cache = CACHE / 'trivy'
-    cache.mkdir(parents=True, exist_ok=True)
-    cache.chmod(0o777)
-    native = run(['docker', 'version', '--format', '{{.Server.Arch}}'], env=environment, capture=True).decode().strip()
-    if native not in ('amd64', 'arm64'):
-        raise ValueError('A native amd64 or arm64 Docker worker is required for scanning')
-    container = ['docker', 'run', '--rm', '--platform', 'linux/' + native, '--user', '65532:65532', '--cap-drop', 'ALL',
-                 '--security-opt', 'no-new-privileges', '--mount', f'type=bind,src={cache},dst=/cache']
-    scanner = ['image', '--cache-dir', '/cache', '--disable-telemetry', '--skip-version-check']
-    # Trivy's filesystem cache is process-exclusive, including across repositories.
-    with (CACHE / 'trivy.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        refresh_scanner_database([*container, TRIVY, *scanner], environment)
-        run([*container, '--mount', f'type=bind,src={archive},dst=/scan/image.tar,readonly', TRIVY, *scanner,
-             '--skip-db-update', '--input', '/scan/image.tar', '--platform', 'linux/amd64', '--scanners', 'vuln',
-             '--severity', 'HIGH,CRITICAL', '--ignore-unfixed', '--exit-code', '1', '--timeout', '15m'], env=environment)
 
 
 def publish(gh, repository, revision, config, output, qualifier):
@@ -1074,7 +1064,6 @@ def publish(gh, repository, revision, config, output, qualifier):
             tag = config['image'] + ':sha-' + revision
             metadata = private / 'build.json'
             run(['docker', 'buildx', 'build', '--platform', 'linux/amd64', '--push', '--provenance=false',
-                 '--no-cache-filter', 'upgraded',
                  '--tag', tag, '--metadata-file', metadata, '--file', dockerfile, '--label',
                  'org.opencontainers.image.source=https://github.com/' + repository,
                  '--label', 'org.opencontainers.image.revision=' + revision, context], env=environment)
@@ -1086,7 +1075,6 @@ def publish(gh, repository, revision, config, output, qualifier):
             require(conform_health(config))
             health = health_manifest(config, record)
             qualify(image, [{'host': e['host'], 'path': e['path'], 'sha256': e['sha256']} for e in health], qualifier)
-            scan_image(image, private, environment)
             if config.get('channel') and revision != gh.api(f'repos/{repository}/commits/main')['sha']:
                 raise ValueError('Main advanced during qualification; release its newer revision instead')
             manifest = {'repository': repository, 'revision': revision, 'images': {'app': image},
@@ -1195,26 +1183,26 @@ def dispatch_updates(gh, repository):
 
 def latest_publisher(gh):
     """The newest immutable publisher release and the digests its publisher.json vouches for."""
-    for release in gh.api(f'repos/{PUBLISHER}/releases?per_page=30'):
-        tag = release['tag_name']
-        if release['draft'] or not release.get('immutable') or not re.fullmatch(r'publisher-[0-9a-f]{40}', tag):
-            continue
-        ref = tag.removeprefix('publisher-')
-        target = gh.api(f'repos/{PUBLISHER}/git/ref/tags/{tag}')['object']
-        if target['type'] != 'commit' or target['sha'] != ref:
-            raise ValueError(f'{tag} does not point to its declared publisher commit')
-        assets = [a for a in release['assets'] if a['name'] == 'publisher.json']
-        if len(assets) != 1:
-            raise ValueError(f'{tag} lacks its publisher.json manifest')
-        data = gh.api(f'repos/{PUBLISHER}/releases/assets/{assets[0]["id"]}', binary=True)
-        if 'sha256:' + hashlib.sha256(data).hexdigest() != assets[0].get('digest'):
-            raise ValueError('Publisher manifest checksum mismatch')
-        manifest = json.loads(data)
-        if manifest.get('ref') != ref or not all(re.fullmatch('[a-f0-9]{64}', str(manifest.get(key)))
-                                                 for key in ('sha256', 'template', 'deploy')):
-            raise ValueError(f'{tag} manifest does not identify its own commit and wiring')
-        return manifest
-    raise ValueError('No immutable publisher release exists')
+    # The release list has no dependable order; publisher CI marks each release it verified as the latest.
+    release = gh.api(f'repos/{PUBLISHER}/releases/latest')
+    tag = release['tag_name']
+    if not release.get('immutable') or not re.fullmatch(r'publisher-[0-9a-f]{40}', tag):
+        raise ValueError('The latest publisher release is not immutable')
+    ref = tag.removeprefix('publisher-')
+    target = gh.api(f'repos/{PUBLISHER}/git/ref/tags/{tag}')['object']
+    if target['type'] != 'commit' or target['sha'] != ref:
+        raise ValueError(f'{tag} does not point to its declared publisher commit')
+    assets = [a for a in release['assets'] if a['name'] == 'publisher.json']
+    if len(assets) != 1:
+        raise ValueError(f'{tag} lacks its publisher.json manifest')
+    data = gh.api(f'repos/{PUBLISHER}/releases/assets/{assets[0]["id"]}', binary=True)
+    if 'sha256:' + hashlib.sha256(data).hexdigest() != assets[0].get('digest'):
+        raise ValueError('Publisher manifest checksum mismatch')
+    manifest = json.loads(data)
+    if manifest.get('ref') != ref or not all(re.fullmatch('[a-f0-9]{64}', str(manifest.get(key)))
+                                             for key in ('sha256', 'template', 'deploy')):
+        raise ValueError(f'{tag} manifest does not identify its own commit and wiring')
+    return manifest
 
 
 def download_publisher(ref):
@@ -1294,82 +1282,15 @@ def adopt(targets):
         print(f'{root.name}: publisher {ref[:12]}; review and commit .release/deploy.py and .github/workflows', flush=True)
 
 
-def base_candidate(tags, now, base=BASE):
-    """The newest cooled-down patch of the pinned nginx minor line, if it differs from the pin."""
-    pinned = re.fullmatch(r'docker\.io/library/nginx:(\d+\.\d+)\.(\d+)-alpine-slim@(sha256:[a-f0-9]{64})', base)
-    minor, patch = pinned.group(1), int(pinned.group(2))
-    eligible = []
-    for tag in tags:
-        found = re.fullmatch(re.escape(minor) + r'\.(\d+)-alpine-slim', str(tag.get('name')))
-        if not found or not re.fullmatch('sha256:[a-f0-9]{64}', str(tag.get('digest'))):
-            continue
-        pushed = datetime.fromisoformat(tag['tag_last_pushed'].replace('Z', '+00:00'))
-        if now - pushed >= timedelta(days=COOLDOWN_DAYS) and int(found.group(1)) >= patch:
-            eligible.append((int(found.group(1)), tag['name'], tag['digest']))
-    if not eligible:
-        return None
-    _, name, image_digest = max(eligible)
-    candidate = f'docker.io/library/nginx:{name}@{image_digest}'
-    return None if candidate == base else candidate
-
-
-def scan_base(image=BASE):
-    """Fail on fixable high or critical vulnerabilities in the runtime base every application image shares."""
-    with tempfile.TemporaryDirectory(prefix='base-scan-') as private:
-        environment = {**os.environ, **SAFE_ENV}
-        run(['docker', 'pull', '--quiet', '--platform', 'linux/amd64', image], env=environment)
-        scan_image(image, Path(private), environment)
-
-
-def rebase(root, candidate):
-    """Rewrite release.py's base pin to a newer patch of the same nginx line, and nothing else."""
-    pinned = re.fullmatch(r'docker\.io/library/nginx:(\d+\.\d+)\.(\d+)-alpine-slim@sha256:[a-f0-9]{64}', BASE)
-    found = re.fullmatch(r'docker\.io/library/nginx:' + re.escape(pinned.group(1))
-                         + r'\.(\d+)-alpine-slim@sha256:[a-f0-9]{64}', candidate or '')
-    if not found or int(found.group(1)) < int(pinned.group(2)) or candidate == BASE:
-        raise ValueError('The base candidate must be a newer digest of the pinned nginx line')
-    source = root / 'release.py'
-    source.write_text(re.sub(r"^BASE = '[^']+'$", f"BASE = '{candidate}'", source.read_text(), count=1, flags=re.M))
-
-
-def refresh_base(gh, root):
-    """Qualify the newest cooled-down patch without write credentials; apply-base commits it."""
-    minor = re.search(r'nginx:(\d+\.\d+)\.', BASE).group(1)
-    url = f'https://hub.docker.com/v2/namespaces/library/repositories/nginx/tags?page_size=100&name={minor}.'
-    with urllib.request.urlopen(url, timeout=60) as response:
-        candidate = base_candidate(json.loads(response.read())['results'], datetime.now(timezone.utc))
-    if candidate is None:
-        print('The nginx base pin is current.', flush=True)
-        return
-    current_main(gh, root, git(root, 'rev-parse', 'HEAD'), PUBLISHER)
-    scan_base(candidate)
-    rebase(root, candidate)
-    run([sys.executable, '-m', 'unittest'], cwd=root, timeout=600)
-    output('base', candidate)
-    print('Qualified base ' + candidate, flush=True)
-
-
-def apply_base(gh, root, candidate):
-    """Commit the qualified base pin to main; nothing is pulled, scanned or tested here."""
-    current_main(gh, root, git(root, 'rev-parse', 'HEAD'), PUBLISHER)
-    rebase(root, candidate)
-    if changed_paths(root) != {'release.py'}:
-        raise ValueError('The base refresh must change only release.py')
-    refreshed = commit_as_bot(root, ['release.py'], 'Refresh the nginx base to ' + candidate.split(':', 2)[1].split('@')[0])
-    push_main(root, PUBLISHER, gh.token, refreshed)
-    dispatch(gh, PUBLISHER, 'ci.yml')
-
-
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', nargs='?', default='deploy', choices=[
-        'deploy', 'status', 'verify', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'checkout-inputs',
-        'template', 'adopt', 'scan-base', 'refresh-base', 'apply-base'])
+        'deploy', 'status', 'verify', 'deploy-backend', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'checkout-inputs',
+        'template', 'adopt'])
     parser.add_argument('targets', nargs='*', type=Path, help='application roots for adopt')
     parser.add_argument('--root', type=Path, default=Path.cwd())
     parser.add_argument('--artifact', type=Path)
-    parser.add_argument('--base', help='qualified base image for apply-base')
     parser.add_argument('--qualifier', default=os.environ.get('RELEASE_QUALIFIER'))
     options = parser.parse_args()
     if options.operation == 'template':
@@ -1377,12 +1298,6 @@ def main():
         return
     if options.operation == 'adopt':
         return adopt(options.targets)
-    if options.operation == 'scan-base':
-        return scan_base()
-    if options.operation == 'refresh-base':
-        return refresh_base(GitHub(), Path(__file__).resolve().parent)
-    if options.operation == 'apply-base':
-        return apply_base(GitHub(), Path(__file__).resolve().parent, options.base)
     if options.operation in ('verify', 'publish') and options.artifact is None:
         raise ValueError('--artifact is required')
     if not options.qualifier and not os.environ.get('GITHUB_ACTIONS'):
@@ -1390,7 +1305,7 @@ def main():
         if settings.exists():
             options.qualifier = json.loads(settings.read_text()).get('qualifier')
     root = options.root.resolve()
-    if options.operation in ('deploy', 'verify', 'publish'):
+    if options.operation in ('deploy', 'verify', 'deploy-backend', 'publish'):
         admit(root)
     if options.operation == 'conform':
         # Static standards of the working tree and committed release wiring; builds are checked by verify.
@@ -1424,10 +1339,12 @@ def main():
         return
     if done:
         return
-    if options.operation in ('deploy', 'publish') and revision != gh.api(f'repos/{repository}/commits/main')['sha']:
+    if options.operation in ('deploy', 'deploy-backend', 'publish') and revision != gh.api(f'repos/{repository}/commits/main')['sha']:
         raise ValueError('Push this commit to main before releasing')
     print(f'Releasing committed source {repository}@{revision}; uncommitted edits are excluded.', flush=True)
-    if options.operation in ('verify', 'publish'):
+    if options.operation == 'deploy-backend':
+        deploy_backend(root, revision, config)
+    elif options.operation in ('verify', 'publish'):
         if options.operation == 'verify':
             verify(root, revision, repository, config, options.artifact.resolve(), local=not bool(os.environ.get('GITHUB_ACTIONS')))
         else:
@@ -1444,6 +1361,7 @@ def main():
                     prepared.rename(verified)
         else:
             print('Reusing the verified artifact; publication rechecks all recorded hashes.', flush=True)
+        deploy_backend(root, revision, config)
         publish(gh, repository, revision, config, verified, options.qualifier)
         shutil.rmtree(verified)
 

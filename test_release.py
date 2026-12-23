@@ -1,5 +1,4 @@
 from contextlib import redirect_stdout
-from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
 import inspect
@@ -45,46 +44,6 @@ class FakeGitHub:
 
 
 class PublicationTests(unittest.TestCase):
-    def test_scan_exports_the_exact_digest_and_retains_security_gates(self):
-        with tempfile.TemporaryDirectory() as directory:
-            private = Path(directory)
-            image = 'ghcr.io/owner/app@sha256:' + 'a' * 64
-            def run(arguments, **kwargs):
-                if arguments[:3] == ['docker', 'image', 'save']:
-                    Path(arguments[4]).write_bytes(b'fixture')
-                if arguments[:2] == ['docker', 'version']:
-                    return b'arm64\n'
-            with patch.object(release, 'CACHE', private / 'cache'), patch.object(release, 'run', side_effect=run) as command, \
-                    patch.object(release.fcntl, 'flock') as lock:
-                release.scan_image(image, private, {})
-            self.assertEqual(command.call_args_list[0].args[0],
-                             ['docker', 'image', 'save', '--output', private / 'image.tar', image])
-            scanner = command.call_args_list[-1].args[0]
-            self.assertIn('type=bind,src=' + str(private / 'image.tar') + ',dst=/scan/image.tar,readonly', scanner)
-            self.assertIn('--input', scanner)
-            self.assertIn('--disable-telemetry', scanner)
-            self.assertIn('HIGH,CRITICAL', scanner)
-            self.assertEqual(scanner[scanner.index('--exit-code') + 1], '1')
-            self.assertNotIn('--image-src', scanner)
-            self.assertNotIn('TRIVY_PASSWORD', scanner)
-            self.assertIn('--skip-db-update', scanner)
-            lock.assert_called_once()
-
-    def test_scanner_database_falls_back_after_a_failed_download_and_never_reads_as_a_finding(self):
-        attempts = []
-        def run(arguments, **kwargs):
-            attempts.append(arguments[arguments.index('--db-repository') + 1])
-            if len(attempts) == 1:
-                raise RuntimeError('docker failed (exit 1)')
-        with patch.object(release, 'run', side_effect=run):
-            release.refresh_scanner_database(['trivy'], {})
-        self.assertEqual(attempts, list(release.TRIVY_DATABASES))
-        with patch.object(release, 'run', side_effect=RuntimeError('docker failed (exit 1)')), \
-                patch.object(release.time, 'sleep') as sleep, \
-                self.assertRaisesRegex(RuntimeError, 'not a security finding'):
-            release.refresh_scanner_database(['trivy'], {})
-        self.assertEqual(sleep.call_count, 3)
-
     def test_image_layers_preserve_all_files_and_normalize_cold_build_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -100,6 +59,7 @@ class PublicationTests(unittest.TestCase):
             context = root / 'context'
             dockerfile = release.image_context(root, context, ['speech-models'])
             self.assertIn('COPY --link layers/0/ /', dockerfile)
+            self.assertEqual(re.findall('^FROM (.*)$', dockerfile, re.M), ['scratch'])
             emitted = {}
             for layer in (context / 'layers').iterdir():
                 served = layer / 'usr/share/nginx/html'
@@ -307,7 +267,7 @@ class PublicationTests(unittest.TestCase):
             environment = {'http_proxy': f'http://127.0.0.1:{port}'} if proxy else {}
             with patch.object(subprocess, 'run', side_effect=docker), \
                     patch.object(signal, 'signal'), patch.object(time, 'sleep'), \
-                    patch.object(sys, 'argv', ['accept', 'fixture@sha256:abc', json.dumps(checks)]), \
+                    patch.object(sys, 'argv', ['accept', 'fixture@sha256:abc', 'nginx@sha256:def', json.dumps(checks)]), \
                     patch.dict(release.os.environ, environment, clear=True), \
                     patch.object(urllib.request, '_opener', None):
                 exec(compile(release.ACCEPT, '<native smoke>', 'exec'), {})
@@ -464,8 +424,12 @@ sys.exit({status})
                     release.gate_dependencies([str(tool)], directory, dict(os.environ))
 
     def test_the_gate_runs_before_anything_is_installed(self):
-        source = inspect.getsource(release.verify)
-        self.assertLess(source.index('gate_dependencies('), source.index("['ci']"))
+        steps = []
+        with patch.object(release, 'toolchain', return_value=['/tools/npm']), \
+                patch.object(release, 'gate_dependencies', side_effect=lambda *_: steps.append('gate')), \
+                patch.object(release, 'run', side_effect=lambda args, **_: steps.append(args[1:])):
+            release.install(Path('/app'), {}, {})
+        self.assertEqual(steps, ['gate', ['ci']])
 
 
 class ToolCacheTests(unittest.TestCase):
@@ -885,16 +849,16 @@ class RepositoryTests(unittest.TestCase):
 class MaintenanceGitHub:
     token = 'fixture-token'
 
-    def __init__(self, main, releases=(), assets=None, tags=None, compare='ahead'):
-        self.main, self.releases, self.assets, self.tags, self.compare = main, list(releases), assets or {}, tags or {}, compare
+    def __init__(self, main, release=None, assets=None, tags=None, compare='ahead'):
+        self.main, self.release, self.assets, self.tags, self.compare = main, release, assets or {}, tags or {}, compare
         self.calls = []
 
     def api(self, path, method='GET', body=None, **options):
         self.calls.append((method, path, body))
         if path.endswith('/commits/main'):
             return {'sha': self.main()}
-        if '/releases?' in path:
-            return self.releases
+        if path.endswith('/releases/latest'):
+            return self.release
         if '/releases/assets/' in path:
             return self.assets[int(path.rsplit('/', 1)[1])]
         if '/git/ref/tags/' in path:
@@ -966,9 +930,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_refresh_adopts_the_newest_immutable_descendant(self):
         source = b'new publisher'
         newest, assets, tags = self.publisher_release('c' * 40, hashlib.sha256(source).hexdigest())
-        mutable = {**self.publisher_release('d' * 40, 'e' * 64)[0], 'immutable': False}
         revision = self.head()
-        gh = MaintenanceGitHub(main=lambda: revision, releases=[mutable, newest], assets=assets, tags=tags)
+        gh = MaintenanceGitHub(main=lambda: revision, release=newest, assets=assets, tags=tags)
         with patch.object(release, 'push_main', side_effect=lambda root, repository, token, commit: self.pushed.append(commit)):
             release.refresh(gh, self.root, revision, 'owner/app', fetch=lambda ref: source)
         self.assertEqual((self.root / '.release/deploy.py').read_text(),
@@ -982,7 +945,7 @@ class MaintenanceTests(unittest.TestCase):
         revision = self.head()
         for changed in [{'template': release.TEMPLATE + '# changed\n'}, {'deploy': release.DEPLOY + '# changed\n'}]:
             newest, assets, tags = self.publisher_release('c' * 40, hashlib.sha256(source).hexdigest(), **changed)
-            gh = MaintenanceGitHub(main=lambda: revision, releases=[newest], assets=assets, tags=tags)
+            gh = MaintenanceGitHub(main=lambda: revision, release=newest, assets=assets, tags=tags)
             with self.subTest(changed=list(changed)):
                 with self.assertRaisesRegex(ValueError, 'Owner action needed.*adopt'):
                     release.refresh(gh, self.root, revision, 'owner/app', fetch=lambda ref: source)
@@ -992,22 +955,44 @@ class MaintenanceTests(unittest.TestCase):
         legacy = json.dumps({'ref': 'c' * 40, 'sha256': 'e' * 64}).encode()
         newest, _, tags = self.publisher_release('c' * 40, 'e' * 64)
         newest['assets'][0]['digest'] = 'sha256:' + hashlib.sha256(legacy).hexdigest()
-        gh = MaintenanceGitHub(main=lambda: revision, releases=[newest], assets={40: legacy}, tags=tags)
+        gh = MaintenanceGitHub(main=lambda: revision, release=newest, assets={40: legacy}, tags=tags)
         with self.assertRaisesRegex(ValueError, 'wiring'):
             release.adoptable_publisher(gh, self.root, revision)
 
-    def test_refresh_never_moves_backwards_or_trusts_a_mismatched_download(self):
+    def test_refresh_never_moves_backwards_or_trusts_a_mutable_release_or_mismatched_download(self):
         newest, assets, tags = self.publisher_release('c' * 40, 'e' * 64)
         revision = self.head()
+        gh = MaintenanceGitHub(main=lambda: revision, release={**newest, 'immutable': False}, assets=assets, tags=tags)
+        with self.assertRaisesRegex(ValueError, 'not immutable'):
+            release.refresh(gh, self.root, revision, 'owner/app')
         for compare, fetched, message in [('behind', b'x', 'does not descend'), ('ahead', b'tampered', 'checksum mismatch')]:
-            gh = MaintenanceGitHub(main=lambda: revision, releases=[newest], assets=assets, tags=tags, compare=compare)
+            gh = MaintenanceGitHub(main=lambda: revision, release=newest, assets=assets, tags=tags, compare=compare)
             with self.subTest(compare=compare), self.assertRaisesRegex(ValueError, message):
                 release.refresh(gh, self.root, revision, 'owner/app', fetch=lambda ref: fetched)
         self.assertEqual(self.head(), revision)
         current, assets, tags = self.publisher_release('a' * 40, 'b' * 64)
-        gh = MaintenanceGitHub(main=lambda: revision, releases=[current], assets=assets, tags=tags)
+        gh = MaintenanceGitHub(main=lambda: revision, release=current, assets=assets, tags=tags)
         release.refresh(gh, self.root, revision, 'owner/app', fetch=lambda ref: self.fail('downloaded the current publisher'))
         self.assertEqual(self.head(), revision)
+
+
+class BackendTests(unittest.TestCase):
+    def test_only_the_declared_deployment_script_receives_the_backend_credential(self):
+        calls = []
+        def run(args, cwd=None, env=None, **options):
+            calls.append((args[1:], 'CONVEX_DEPLOY_KEY' in env, 'GH_TOKEN' in env))
+        with patch.object(release, 'toolchain', return_value=['/tools/pnpm']), \
+                patch.object(release, 'gate_dependencies'), patch.object(release, 'archive_source'), \
+                patch.object(release, 'run', side_effect=run), \
+                patch.dict(release.os.environ, {'CONVEX_DEPLOY_KEY': 'fixture', 'GH_TOKEN': 'fixture'}):
+            release.deploy_backend(Path('/app'), 'HEAD', {})
+            self.assertEqual(calls, [])
+            release.deploy_backend(Path('/app'), 'HEAD', {'backend': 'deploy:convex'})
+            self.assertEqual(calls, [(['install', '--frozen-lockfile'], False, False),
+                                     (['run', 'deploy:convex'], True, False)])
+            del release.os.environ['CONVEX_DEPLOY_KEY']
+            with self.assertRaisesRegex(ValueError, 'CONVEX_DEPLOY_KEY'):
+                release.deploy_backend(Path('/app'), 'HEAD', {'backend': 'deploy:convex'})
 
 
 class AdmissionTests(unittest.TestCase):
@@ -1034,51 +1019,11 @@ class AdmissionTests(unittest.TestCase):
             release.admit(Path(elsewhere) / 'app')
 
 
-class BaseImageTests(unittest.TestCase):
-    def test_refresh_selects_the_newest_cooled_down_patch_of_the_pinned_line(self):
-        now = datetime(2026, 11, 7, tzinfo=timezone.utc)
-        base = 'docker.io/library/nginx:1.30.6-alpine-slim@sha256:' + 'a' * 64
-        def tag(name, digest, days):
-            return {'name': name, 'digest': 'sha256:' + digest * 64,
-                    'tag_last_pushed': (now - timedelta(days=days)).isoformat().replace('+00:00', 'Z')}
-        tags = [tag('1.30.7-alpine-slim', 'b', 8), tag('1.30.8-alpine-slim', 'c', 2), tag('1.31.0-alpine-slim', 'd', 30),
-                tag('1.30.9-alpine', 'e', 30), tag('1.30.5-alpine-slim', 'f', 30)]
-        self.assertEqual(release.base_candidate(tags, now, base),
-                         'docker.io/library/nginx:1.30.7-alpine-slim@sha256:' + 'b' * 64)
-        self.assertIsNone(release.base_candidate([tag('1.30.6-alpine-slim', 'a', 9)], now, base))
-        self.assertIsNone(release.base_candidate([tag('1.30.6-alpine-slim', 'b', 3), tag('1.30.5-alpine-slim', 'c', 30)], now, base))
-        self.assertEqual(release.base_candidate([tag('1.30.6-alpine-slim', 'b', 7)], now, base),
-                         'docker.io/library/nginx:1.30.6-alpine-slim@sha256:' + 'b' * 64)
-
-    def test_a_base_refresh_is_qualified_without_write_credentials_and_committed_by_a_job_that_scans_nothing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            git = git_fixture(root)
-            (root / 'release.py').write_text(Path(release.__file__).read_text())
-            git('add', '--all')
-            git('commit', '--quiet', '-m', 'Publisher')
-            pinned = re.fullmatch(r'(docker\.io/library/nginx:\d+\.\d+\.)(\d+)(-alpine-slim@sha256:)[a-f0-9]{64}', release.BASE)
-            newer = pinned.group(1) + str(int(pinned.group(2)) + 1) + pinned.group(3) + 'c' * 64
-            revision = git('rev-parse', 'HEAD')
-            for candidate in ['', release.BASE, pinned.group(1) + str(int(pinned.group(2)) - 1) + pinned.group(3) + 'c' * 64,
-                              'docker.io/library/nginx:9.9.9-alpine-slim@sha256:' + 'c' * 64,
-                              'docker.io/evil/nginx' + newer.removeprefix('docker.io/library/nginx'), newer + '\nBASE = 1']:
-                with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, 'newer digest'):
-                    release.apply_base(MaintenanceGitHub(main=lambda: revision), root, candidate)
-            pushed = []
-            gh = MaintenanceGitHub(main=lambda: revision)
-            with patch.object(release, 'scan_base', side_effect=AssertionError('apply-base must not scan')), \
-                    patch.object(release, 'push_main', side_effect=lambda root, repository, token, commit: pushed.append((repository, commit))):
-                release.apply_base(gh, root, newer)
-            self.assertEqual(pushed, [(release.PUBLISHER, git('rev-parse', 'HEAD'))])
-            self.assertEqual(git('show', '--name-only', '--format=', 'HEAD'), 'release.py')
-            self.assertIn(f"\nBASE = '{newer}'\n", (root / 'release.py').read_text())
-            self.assertIn(('POST', f'repos/{release.PUBLISHER}/actions/workflows/ci.yml/dispatches', {'ref': 'main'}), gh.calls)
-
+class WorkflowTests(unittest.TestCase):
     def test_the_template_is_the_only_release_workflow_and_calls_only_the_deploy_command(self):
         commands = re.findall(r'^\s+run: (.*)$', release.TEMPLATE, re.M)
         self.assertEqual({command.split()[2] for command in commands},
-                         {'status', 'verify', 'publish', 'refresh', 'audit', 'dispatch-updates', 'checkout-inputs'})
+                         {'status', 'verify', 'deploy-backend', 'publish', 'refresh', 'audit', 'dispatch-updates', 'checkout-inputs'})
         self.assertTrue(all(command.startswith('python3 .release/deploy.py ') for command in commands))
         self.assertNotIn(release.LEGACY_CALLER, release.TEMPLATE)
 
@@ -1093,9 +1038,9 @@ class BaseImageTests(unittest.TestCase):
                 with self.subTest(job=name):
                     if re.search(r'^      \w+: write$', job, re.M):
                         self.assertNotRegex(job, 'setup-node|setup-uv|actions/cache|submodules|unittest')
-                        self.assertLessEqual(set(commands), {'publish', 'apply-fix', 'refresh', 'apply-base'})
+                        self.assertLessEqual(set(commands), {'publish', 'refresh'})
                     else:
-                        self.assertFalse(set(commands) & {'publish', 'apply-fix', 'refresh', 'apply-base'})
+                        self.assertFalse(set(commands) & {'publish', 'refresh'})
 
 
 if __name__ == '__main__':

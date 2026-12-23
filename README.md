@@ -13,7 +13,6 @@ The package manager comes from its exact `packageManager` pin (pnpm 11 or newer)
 Dependencies use frozen installation and local stores; speech assets can reuse a verified local cache.
 Successful local builds survive a failed publication in the private artifact cache;
 retrying verifies their hashes and resumes publication. Publication removes that cache.
-Local image scans serialize access to the shared Trivy cache across repositories.
 All downloads of executable tooling have pinned versions and checksums.
 Local `deploy`, `verify` and `publish` queue behind the monorepo's
 `tools/heavy` admission lock and run at utility priority; CI runners are dedicated machines.
@@ -24,7 +23,7 @@ Local `deploy`, `verify` and `publish` queue behind the monorepo's
 `release.py` at `REF` from this public repository and checks `SHA256`. Every
 application commits `.github/workflows/web-release.yml` byte for byte as
 `python3 .release/deploy.py template` prints it; its steps only call the deploy
-command (`status`, `verify`, `publish`, `refresh`, `dispatch-updates`, `audit`).
+command (`status`, `verify`, `deploy-backend`, `publish`, `refresh`, `dispatch-updates`, `audit`).
 Private repositories have no GitHub-hosted minutes or artifact storage, so their jobs
 run on the owner's self-hosted `ci-web` guest (servers inventory `builders`); public
 sources, listed in `HOSTED_REPOSITORIES` and nowhere else, keep hosted runners. A job
@@ -125,14 +124,18 @@ only for hosts listed in the servers inventory.
 
 The publisher scans committed source for secrets, runs `check`, preserves the app's
 dependency/license/SBOM gates, builds once, checks required output and hashes the
-artifact. It builds a copy-only amd64 image on a pinned nginx base whose Alpine
-packages are upgraded afresh on every publish, runs the exact digest as linux/amd64, and scans high/critical fixable vulnerabilities before
-publishing. Failed qualification never becomes a deployable release. Images must
-be private. Provider build credentials stay local or in the existing GitHub secrets.
-This repository scans the pinned base daily and weekly moves it to the newest
-patch of its nginx line that has been published for 7 days: `refresh-base` scans
-and tests the candidate without write credentials, then `apply-base` commits only
-that pin line.
+artifact. The image is a transport: it holds the site's files and `nginx.conf` and no
+operating system or server, so there is nothing in it to patch or scan. Jump serves the
+files of every application with its one stock nginx, and qualification serves the exact
+digest's files with the stock nginx pinned in `release.py`. Failed qualification never
+becomes a deployable release. Images must be private. Provider build credentials stay
+local or in the existing GitHub secrets.
+
+`backend` in `.release/config.json` names the package script that deploys the
+application's backend, such as `convex deploy`. A release of `main` runs it from the
+verified commit with the repository secret `CONVEX_DEPLOY_KEY` before it publishes the
+site, so a site never calls functions that are not there. The previous site keeps running
+until Jump takes the release: a backend change stays compatible with it.
 
 Each static output directory occupies an independent image layer. Apps may declare
 `immutableDirectories` for top-level output directories whose URLs change whenever
