@@ -49,7 +49,7 @@ ACTIONLINT = {
     ('Linux', 'aarch64'): ('linux_arm64', '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'),
     ('Linux', 'x86_64'): ('linux_amd64', '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'),
 }
-# Application checks and lockfile fixes on the 4-CPU CI guest take up to ~10 minutes (Sups); jobs stop at 60.
+# Application checks on the 4-CPU CI guest take up to ~10 minutes (Sups); jobs stop at 60.
 CHECK_TIMEOUT = 1800
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'app-releases'
 SAFE_ENV = {'DO_NOT_TRACK': '1', 'NEXT_TELEMETRY_DISABLED': '1', 'ASTRO_TELEMETRY_DISABLED': '1',
@@ -68,8 +68,9 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: '17 5 * * 1'
-    - cron: '47 4 * * 1'
+    - cron: '17 4 * * *'
+  repository_dispatch:
+    types: [maintain]
   workflow_dispatch:
 permissions:
   contents: read
@@ -79,7 +80,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'schedule'
+    if: contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/renovate/'))
     runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
     timeout-minutes: 60
     permissions:
@@ -119,18 +120,23 @@ jobs:
           OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL }}
         run: python3 .release/deploy.py verify --artifact "$RUNNER_TEMP/artifact"
       - name: Publish the verified artifact
-        if: steps.status.outputs.published != 'true'
+        if: steps.status.outputs.published != 'true' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py publish --artifact "$RUNNER_TEMP/artifact"
-  audit:
-    if: github.ref == 'refs/heads/main' && github.event.schedule == '17 5 * * 1'
+  maintain:
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","repository_dispatch"]'), github.event_name)
     runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
     timeout-minutes: 60
+    # The workflow token pushes update branches and merges them; its pushes start no workflows, so this job starts them.
     permissions:
       contents: write
-      packages: read
       actions: write
+      checks: read
+      statuses: write
+      pull-requests: read
+      issues: read
+      vulnerability-alerts: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -141,55 +147,34 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - uses: astral-sh/setup-uv@56618cab7a58e3efc9b282dd3de75bbf1075db9b
-        with:
-          version: '0.13.1'
-          enable-cache: false
-      - id: audit
-        name: Audit committed dependencies, static standards and publisher adoption
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .release/deploy.py audit
-      - id: fix
-        name: Commit a lockfile-only security fix locally
-        if: steps.audit.outcome == 'failure'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .release/deploy.py fix
-      - name: Qualify the fixed lockfile
-        if: steps.fix.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
-          HOL_UNLOCK_CODE: ${{ secrets.HOL_UNLOCK_CODE }}
-          VITE_ELEVENLABS_AGENT_ID: ${{ vars.VITE_ELEVENLABS_AGENT_ID }}
-          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
-          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
-          OPENAI_VISION_MODEL: ${{ vars.OPENAI_VISION_MODEL }}
-        run: python3 .release/deploy.py verify --artifact "$RUNNER_TEMP/qualified"
-      - name: Fast-forward main to the qualified lockfile and request its release
-        if: steps.fix.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FIX_TREE: ${{ steps.fix.outputs.tree }}
-        run: python3 .release/deploy.py apply-fix --tree "$FIX_TREE"
-  refresh:
-    if: github.ref == 'refs/heads/main' && github.event.schedule == '47 4 * * 1'
-    runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - name: Adopt the newest publisher release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py refresh
+      - name: Update dependencies on branches and merge those that passed
+        if: always()
+        uses: renovatebot/github-action@266fef21329c44765ad42f9dea1f01f5d2d91084
+        with:
+          token: ${{ github.token }}
+          renovate-version: 44.239.1@sha256:7dba1a3b916a2cf302ba0df458ddcc8fcbac3c92d0fe9882ac13ba0363de656b
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_GLOBAL_EXTENDS: '["github>xmanatee/workflows"]'
+          RENOVATE_PLATFORM_COMMIT: enabled
+          RENOVATE_ONBOARDING: 'false'
+          RENOVATE_REQUIRE_CONFIG: optional
+          RENOVATE_GIT_AUTHOR: 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
+          DO_NOT_TRACK: '1'
+      - name: Check every update branch and release every merged update
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .release/deploy.py dispatch-updates
+      - name: Audit committed dependencies and static standards
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .release/deploy.py audit
 '''
 
 DEPLOY = '''\
@@ -494,7 +479,8 @@ def lint_workflows(root, environment):
         f'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_{name}.tar.gz', checksum, 'actionlint')
     run(['shellcheck', '--version'], env=environment)
     workflows = sorted((root / '.github/workflows').glob('*.yml')) + sorted((root / '.github/workflows').glob('*.yaml'))
-    run([executable, *workflows], cwd=root, env=environment)
+    # GitHub supports this Dependabot permission; remove the exception when actionlint knows it.
+    run([executable, '-ignore', 'unknown permission scope "vulnerability-alerts"', *workflows], cwd=root, env=environment)
 
 
 HEAVY = re.compile(r'(?<![\w./-])(?:playwright|cypress|puppeteer|detox|maestro|xcodebuild|gradlew?)(?![\w.-])'
@@ -570,7 +556,7 @@ def conform_package(root, project, config):
         return issues + ['Pin exactly one package manager (npm or pnpm) to an exact version in packageManager']
     manager, major = manager.group(1), int(package['packageManager'].split('@')[1].split('.')[0])
     if manager == 'pnpm' and major < 11:
-        issues.append('Pin pnpm 11 or newer; automatic security fixes need pnpm audit --fix=update')
+        issues.append('Pin pnpm 11 or newer')
     lockfiles = [name for name in ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb')
                  if (project / name).exists()]
     if lockfiles != [LOCKFILES[manager]]:
@@ -592,11 +578,8 @@ def conform_package(root, project, config):
 
 def conform_release(config):
     issues = []
-    command = config.get('audit')
-    if (not isinstance(command, list) or not command
-            or not all(isinstance(word, str) and word for word in command)
-            or not any('audit' in word for word in command)):
-        issues.append('.release/config.json audit must name the dependency audit command')
+    if 'audit' in config:
+        issues.append('Remove audit from .release/config.json; the publisher owns the dependency audit')
     if not isinstance(config.get('browserEvents', False), bool):
         issues.append('.release/config.json browserEvents must be a boolean')
     if bool(config.get('allowPublicSource')) != (config.get('repository') in HOSTED_REPOSITORIES):
@@ -841,11 +824,8 @@ def gate_dependencies(manager, project, environment):
             for url, title, severity, malicious in blocked))
 
 
-def audit(gh, root, revision, config):
-    """Audit the committed lockfile, static standards and publisher adoption even when this revision already has a release."""
-    adoptable = adoptable_publisher(gh, root, revision)
-    if adoptable:
-        print(f'Publisher {adoptable[0][:12]} awaits the weekly refresh.', flush=True)
+def audit(root, revision, config):
+    """Audit the committed lockfile and static standards even when this revision already has a release."""
     with tempfile.TemporaryDirectory(prefix='app-audit-') as temporary:
         source = Path(temporary)
         environment = {**os.environ, **config.get('environment', {}), **SAFE_ENV,
@@ -856,7 +836,7 @@ def audit(gh, root, revision, config):
         require(conform_repository(root, revision) + conform_static(source, config))
         project = safe_path(source, config['workingDirectory']) if config.get('workingDirectory') else source
         manager = toolchain(source, environment, project)
-        run([*manager, *config['audit']], cwd=project, env=environment, timeout=180)
+        gate_dependencies(manager, project, environment)
 
 
 def verify(root, revision, repository, config, output, *, local=True):
@@ -1169,9 +1149,9 @@ def push_main(root, repository, token, revision):
         env=environment, capture=True)
 
 
-def dispatch(gh, repository, workflow):
+def dispatch(gh, repository, workflow, ref='main'):
     # Pushes made with GITHUB_TOKEN start no workflow; a dispatch is the permitted trigger.
-    gh.api(f'repos/{repository}/actions/workflows/{workflow}/dispatches', 'POST', {'ref': 'main'})
+    gh.api(f'repos/{repository}/actions/workflows/{workflow}/dispatches', 'POST', {'ref': ref})
 
 
 def current_main(gh, root, revision, repository):
@@ -1192,71 +1172,23 @@ def changed_paths(root):
         git(root, 'ls-files', '--others', '--exclude-standard').splitlines())
 
 
-def lockfile_path(root, config):
-    """The project directory and the committed manager's lockfile, relative to the repository root."""
-    project = safe_path(root, config['workingDirectory']) if config.get('workingDirectory') else root.resolve()
-    manager = re.fullmatch(r'(npm|pnpm)@\d+\.\d+\.\d+', json.loads((project / 'package.json').read_text()).get('packageManager', ''))
-    if not manager:
-        raise ValueError('Pin npm or pnpm to an exact version')
-    return project, manager.group(1), str((project / LOCKFILES[manager.group(1)]).relative_to(root.resolve()))
+def dispatch_updates(gh, repository):
+    """Start the workflow for main and every update branch whose current commit has none; retry a failure once.
 
-
-def fix(gh, root, revision, repository, config):
-    """Resolve a lockfile-only security fix and commit it locally, before any dependency code runs.
-
-    The package manager runs without credentials. The verify step then qualifies this commit, and only
-    apply-fix, which installs and builds nothing, may push its recorded tree.
+    Pushes by the workflow token start nothing. A dropped connection on the runner fails a sound revision, so each
+    revision gets one second attempt.
     """
-    current_main(gh, root, revision, repository)
-    project, name, lockfile = lockfile_path(root, config)
-    environment = {**os.environ, **config.get('environment', {}), **SAFE_ENV, 'npm_config_ignore_scripts': 'true',
-                   'GH_CONFIG_DIR': str(CACHE / 'no-github-credentials')}
-    for key in CREDENTIALS:
-        environment.pop(key, None)
-    manager = toolchain(root, environment, project)
-    try:
-        run([*manager, *config['audit']], cwd=project, env=environment, timeout=180)
-    except RuntimeError:
-        pass
-    else:
-        raise ValueError('The committed dependencies pass their audit; correct the standards the audit reported')
-    # The release-age cooldown in the committed manager configuration governs which versions resolve.
-    run([*manager, *(['audit', 'fix', '--package-lock-only'] if name == 'npm' else ['audit', '--fix=update'])],
-        cwd=project, env=environment, timeout=CHECK_TIMEOUT)
-    changed = changed_paths(root)
-    if changed - {lockfile}:
-        raise ValueError('The security fix changes more than the lockfile; make a reviewed change: '
-                         + ', '.join(sorted(changed - {lockfile})))
-    if not changed:
-        raise ValueError('No lockfile-only fix resolves the audit; make a reviewed dependency change')
-    try:
-        run([*manager, *config['audit']], cwd=project, env=environment, timeout=180)
-    except RuntimeError:
-        raise ValueError('The lockfile-only fix does not satisfy the audit; make a reviewed dependency change') from None
-    fixed = commit_as_bot(root, [lockfile], 'Apply lockfile-only security fixes')
-    tree = git(root, 'rev-parse', fixed + '^{tree}')
-    output('tree', tree)
-    print(f'Committed {fixed[:12]} (tree {tree[:12]}) locally; qualify it before apply-fix pushes it.', flush=True)
-
-
-def apply_fix(gh, root, revision, repository, config, tree):
-    """Fast-forward main to the qualified lockfile-only fix commit in this checkout; nothing is installed or built here."""
-    if not re.fullmatch('[0-9a-f]{40}', tree or ''):
-        raise ValueError('apply-fix needs the qualified fix tree')
-    if git(root, 'status', '--porcelain'):
-        raise ValueError('Automatic commits start from a clean checkout')
-    parents = git(root, 'rev-list', '--parents', '--max-count=1', revision).split()[1:]
-    if len(parents) != 1 or parents[0] != gh.api(f'repos/{repository}/commits/main')['sha']:
-        raise ValueError('Automatic commits apply only to the current main')
-    _, _, lockfile = lockfile_path(root, config)
-    if (git(root, 'diff', '--name-only', parents[0], revision).splitlines() != [lockfile]
-            or git(root, 'log', '-1', '--format=%an <%ae>', revision) != f'{BOT[0]} <{BOT[1]}>'):
-        raise ValueError('The fix commit must be the publisher changing exactly ' + lockfile)
-    if git(root, 'rev-parse', revision + '^{tree}') != tree:
-        raise ValueError('The fix commit differs from the qualified fix')
-    push_main(root, repository, gh.token, revision)
-    dispatch(gh, repository, Path(WORKFLOW).name)
-    print(f'Pushed {revision[:12]} to main and requested its release.', flush=True)
+    workflow = f'repos/{repository}/actions/workflows/{Path(WORKFLOW).name}/runs'
+    branches = [('main', gh.api(f'repos/{repository}/commits/main')['sha'])]
+    branches += [(ref['ref'].removeprefix('refs/heads/'), ref['object']['sha'])
+                 for ref in gh.api(f'repos/{repository}/git/matching-refs/heads/renovate/')]
+    for branch, revision in branches:
+        runs = [run for run in gh.api(f'{workflow}?head_sha={revision}&per_page=20')['workflow_runs']
+                if run['event'] in ('push', 'workflow_dispatch')]
+        if not runs:
+            dispatch(gh, repository, Path(WORKFLOW).name, branch)
+        elif runs[0]['conclusion'] == 'failure' and runs[0]['run_attempt'] == 1:
+            gh.api(f'repos/{repository}/actions/runs/{runs[0]["id"]}/rerun-failed-jobs', 'POST', {})
 
 
 def latest_publisher(gh):
@@ -1353,6 +1285,10 @@ def adopt(targets):
             if LEGACY_CALLER in legacy.read_text() and legacy != root / WORKFLOW:
                 legacy.unlink()
         (root / WORKFLOW).write_text(TEMPLATE)
+        settings = root / '.release/config.json'
+        config = json.loads(settings.read_text())
+        if config.pop('audit', None) is not None:
+            settings.write_text(json.dumps(config, indent=2, ensure_ascii=False) + '\n')
         print(f'{root.name}: publisher {ref[:12]}; review and commit .release/deploy.py and .github/workflows', flush=True)
 
 
@@ -1426,12 +1362,11 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', nargs='?', default='deploy', choices=[
-        'deploy', 'status', 'verify', 'publish', 'conform', 'audit', 'fix', 'apply-fix', 'refresh', 'checkout-inputs',
+        'deploy', 'status', 'verify', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'checkout-inputs',
         'template', 'adopt', 'scan-base', 'refresh-base', 'apply-base'])
     parser.add_argument('targets', nargs='*', type=Path, help='application roots for adopt')
     parser.add_argument('--root', type=Path, default=Path.cwd())
     parser.add_argument('--artifact', type=Path)
-    parser.add_argument('--tree', help='qualified fix tree for apply-fix')
     parser.add_argument('--base', help='qualified base image for apply-base')
     parser.add_argument('--qualifier', default=os.environ.get('RELEASE_QUALIFIER'))
     options = parser.parse_args()
@@ -1453,7 +1388,7 @@ def main():
         if settings.exists():
             options.qualifier = json.loads(settings.read_text()).get('qualifier')
     root = options.root.resolve()
-    if options.operation in ('deploy', 'verify', 'publish', 'fix'):
+    if options.operation in ('deploy', 'verify', 'publish'):
         admit(root)
     if options.operation == 'conform':
         # Static standards of the working tree and committed release wiring; builds are checked by verify.
@@ -1467,7 +1402,7 @@ def main():
     if options.operation == 'checkout-inputs':
         return checkout_inputs(root, revision, config.get('submodules', []))
     if options.operation == 'audit':
-        return audit(GitHub(), root, revision, config)
+        return audit(root, revision, config)
     repository = config['repository']
     gh = GitHub()
     if not gh.api(f'repos/{repository}')['private'] and not config.get('allowPublicSource'):
@@ -1476,10 +1411,8 @@ def main():
         raise ValueError('Public-source exceptions require a separate release channel')
     if options.operation == 'refresh':
         return refresh(gh, root, revision, repository)
-    if options.operation == 'fix':
-        return fix(gh, root, revision, repository, config)
-    if options.operation == 'apply-fix':
-        return apply_fix(gh, root, revision, repository, config, options.tree)
+    if options.operation == 'dispatch-updates':
+        return dispatch_updates(gh, repository)
     require_private_package(gh, repository, config)
     done = completed(gh, repository, revision, config)
     if options.operation == 'status':

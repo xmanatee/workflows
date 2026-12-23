@@ -1,0 +1,29 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Application dependencies. The daily maintain job of web-release.yml runs Renovate with this preset; an update reaches main without a pull request once its branch passes release verification, and main then releases it.",
+  "extends": ["config:recommended", ":disableDependencyDashboard"],
+  "enabledManagers": ["npm", "nvm"],
+  "automerge": true,
+  "automergeType": "branch",
+  "prCreation": "status-success",
+  "rebaseWhen": "behind-base-branch",
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "vulnerabilityAlerts": {
+    "description": "Raised at once and alone. npm and pnpm still refuse a version younger than each project's own seven-day cooldown.",
+    "prCreation": "status-success"
+  },
+  "packageRules": [
+    {
+      "description": "One verification and one release a week for routine updates.",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "dependencies",
+      "schedule": ["* * * * 1"]
+    },
+    {
+      "description": "Majors can change behavior the checks do not cover; they move deliberately.",
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
+}

@@ -15,7 +15,7 @@ Successful local builds survive a failed publication in the private artifact cac
 retrying verifies their hashes and resumes publication. Publication removes that cache.
 Local image scans serialize access to the shared Trivy cache across repositories.
 All downloads of executable tooling have pinned versions and checksums.
-Local `deploy`, `verify`, `publish` and `fix` queue behind the monorepo's
+Local `deploy`, `verify` and `publish` queue behind the monorepo's
 `tools/heavy` admission lock and run at utility priority; CI runners are dedicated machines.
 
 ## Pinning and CI
@@ -24,21 +24,21 @@ Local `deploy`, `verify`, `publish` and `fix` queue behind the monorepo's
 `release.py` at `REF` from this public repository and checks `SHA256`. Every
 application commits `.github/workflows/web-release.yml` byte for byte as
 `python3 .release/deploy.py template` prints it; its steps only call the deploy
-command (`status`, `verify`, `publish`, `audit`, `fix`, `apply-fix`, `refresh`).
+command (`status`, `verify`, `publish`, `refresh`, `dispatch-updates`, `audit`).
 Private repositories have no GitHub-hosted minutes or artifact storage, so their jobs
 run on the owner's self-hosted `ci-web` guest (servers inventory `builders`); public
 sources, listed in `HOSTED_REPOSITORIES` and nowhere else, keep hosted runners. A job
 verifies and publishes in one checkout and passes nothing to another job. Jobs
 administer their guest, so separate jobs would not isolate the write token; within a
-job, dependency code still runs without credentials, and `publish`, `apply-fix` and
+job, dependency code still runs without credentials, and `publish` and
 `refresh` install and build nothing.
 After its tests, this repository's CI publishes an immutable `publisher-<commit>`
 release carrying `publisher.json` (`ref`, `sha256`, and the `template` and `deploy`
-command digests). The weekly `refresh` job adopts the newest such release that
+command digests). The daily `refresh` step adopts the newest such release that
 descends from the current pin and whose template and deploy-command digests match
 the application's committed files, by committing the two pin lines to `main` as
 `github-actions[bot]`, then dispatches the release. `GITHUB_TOKEN` cannot change
-workflow files, so a release that changes either fails `refresh` and the weekly audit
+workflow files, so a release that changes either fails `refresh`
 with an owner-action message: `python3 release.py adopt <app>...` from a committed,
 pushed checkout of this repository writes the pin and template into each application;
 review and commit them there.
@@ -46,12 +46,12 @@ review and commit them there.
 ## Standards
 
 `conform` has two parts. The static part needs no install or build and runs in
-every verification and in the weekly scheduled audit: package scripts (`check`
+every verification and in the daily audit: package scripts (`check`
 stays light; `check:all` and every heavy entrypoint such as bench, e2e, browser or
 image-build scripts run through `tools/heavy`), one exact package manager and
 lockfile, private packages, the uniform 7-day release-age cooldown
 (`min-release-age=7` in `.npmrc`, or `minimumReleaseAge: 10080` in
-`pnpm-workspace.yaml`), the audit command, health declarations, the committed CI
+`pnpm-workspace.yaml`), health declarations, the committed CI
 template and deploy command, and the nginx Content-Security-Policy. The bundle
 part runs after the build: no telemetry or external index assets, every health
 marker present, and the event client present when `browserEvents` is true.
@@ -83,20 +83,17 @@ built with it as well, so refusing would only hold back its update. Keep build t
 `devDependencies`. A finding in shipped code without a compatible fix needs a reviewed entry
 in pnpm's `auditConfig.ignoreGhsas` that says why it cannot be reached.
 
-The config's `audit` argv is the weekly audit, `python3 .release/deploy.py audit`. The scheduled job runs it and
-the static standards against the committed lockfile with the pinned manager,
-without installing app dependencies, building or publishing; the dependency audit
-gets no credentials, and the token only checks publisher adoption.
-An existing immutable release never skips this audit. When it fails, the same
-job runs `fix`: the manager's lockfile-only fix (`npm audit fix
---package-lock-only` or `pnpm audit --fix=update`, both under the committed cooldown),
-refusing any change outside the lockfile, re-auditing and committing locally. It
-records the commit's tree before `verify` installs and builds that commit. Only then
-does `apply-fix`, which installs and builds nothing, accept that local commit: one
-`github-actions[bot]` commit on the current `main` changing exactly the lockfile with
-the recorded tree. It fast-forwards `main` and dispatches the release.
-Fixes that need manifest changes stay reviewed source changes and leave the
-scheduled run failing, as does a failed audit with no dependency finding.
+The daily `maintain` job runs [Renovate](default.json) in each application with the workflow
+token alone; `gh api repos/xmanatee/<app>/dispatches -f event_type=maintain` starts it now.
+Routine updates arrive as one branch a week; a security update gets its own
+branch at once, although npm and pnpm refuse any version younger than the project's seven-day
+cooldown, so a fresh fix waits for that age. The job starts this same workflow on every update
+branch, which verifies but never publishes there, and Renovate merges a branch that passed on
+its next run; `dispatch-updates` then releases main. Majors move by hand. Renovate must update
+only what verification covers: a repository with other products lists its site's paths in
+`includePaths` of its own `renovate.json`. `audit` ends the job by applying the dependency gate
+and static standards to the committed main, even when that revision is already released. The
+owner's monitoring reports a main that stays unreleased.
 
 ## Sources
 
