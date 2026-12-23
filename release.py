@@ -163,6 +163,8 @@ jobs:
           RENOVATE_PLATFORM_COMMIT: enabled
           RENOVATE_ONBOARDING: 'false'
           RENOVATE_REQUIRE_CONFIG: optional
+          # An aborted run would otherwise pass while raising no update.
+          RENOVATE_EXIT_CODE_FOR_ERRORS: 'true'
           RENOVATE_GIT_AUTHOR: 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
           DO_NOT_TRACK: '1'
       - name: Check every update branch and release every merged update

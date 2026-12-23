@@ -89,7 +89,8 @@ Routine updates arrive as one branch a week; a security update gets its own
 branch at once, although npm and pnpm refuse any version younger than the project's seven-day
 cooldown, so a fresh fix waits for that age. The job starts this same workflow on every update
 branch, which verifies but never publishes there, and Renovate merges a branch that passed on
-its next run; `dispatch-updates` then releases main. Majors move by hand. Renovate must update
+its next run; `dispatch-updates` then releases main. Majors move by hand. Renovate reads the pull request
+list although it opens none, so the repository keeps pull requests enabled. Renovate must update
 only what verification covers: a repository with other products lists its site's paths in
 `includePaths` of its own `renovate.json`. `audit` ends the job by applying the dependency gate
 and static standards to the committed main, even when that revision is already released. The
