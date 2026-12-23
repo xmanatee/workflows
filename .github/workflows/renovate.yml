@@ -12,6 +12,12 @@ on:
         description: The caller's workflow that verifies renovate/* branches and releases main
         type: string
         default: ci.yml
+      docker-max-pages:
+        description: >-
+          Pages of tags to read per image. Docker Hub refuses anonymous requests past page 10, after which its images
+          lose their release dates; GHCR lists tags in no useful order, so a repository with many needs all of them.
+        type: number
+        default: 10
 # The caller grants the token: contents, actions and statuses write; checks, pull-requests, issues and
 # vulnerability-alerts read. It pushes and merges update branches; its pushes start no workflows, so this job starts them.
 jobs:
@@ -30,9 +36,7 @@ jobs:
           RENOVATE_REQUIRE_CONFIG: required
           # An aborted run would otherwise pass while raising no update.
           RENOVATE_EXIT_CODE_FOR_ERRORS: 'true'
-          # Docker Hub refuses anonymous requests past page 10. Renovate would then lose every release date and hold all
-          # base images as too young.
-          RENOVATE_DOCKER_MAX_PAGES: '10'
+          RENOVATE_DOCKER_MAX_PAGES: ${{ inputs.docker-max-pages }}
           RENOVATE_GIT_AUTHOR: 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
           DO_NOT_TRACK: '1'
       - name: Verify every update branch and release every merged update
