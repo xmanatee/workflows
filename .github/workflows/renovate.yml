@@ -1,0 +1,57 @@
+name: Renovate
+# For repositories that verify and release with a workflow of their own; web applications run Renovate in web-release.yml.
+# Renovate moves pins on branches; each branch reaches main only after the named workflow passes on it.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner labels as a JSON array
+        type: string
+        required: true
+      workflow:
+        description: The caller's workflow that verifies renovate/* branches and releases main
+        type: string
+        default: ci.yml
+# The caller grants the token: contents, actions and statuses write; checks, pull-requests, issues and
+# vulnerability-alerts read. It pushes and merges update branches; its pushes start no workflows, so this job starts them.
+jobs:
+  renovate:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 60
+    steps:
+      - uses: renovatebot/github-action@266fef21329c44765ad42f9dea1f01f5d2d91084 # v46.3.13
+        with:
+          token: ${{ github.token }}
+          renovate-version: 44.239.1@sha256:7dba1a3b916a2cf302ba0df458ddcc8fcbac3c92d0fe9882ac13ba0363de656b
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_PLATFORM_COMMIT: enabled
+          RENOVATE_ONBOARDING: 'false'
+          RENOVATE_REQUIRE_CONFIG: required
+          # An aborted run would otherwise pass while raising no update.
+          RENOVATE_EXIT_CODE_FOR_ERRORS: 'true'
+          # Docker Hub refuses anonymous requests past page 10. Renovate would then lose every release date and hold all
+          # base images as too young.
+          RENOVATE_DOCKER_MAX_PAGES: '10'
+          RENOVATE_GIT_AUTHOR: 'github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>'
+          DO_NOT_TRACK: '1'
+      - name: Verify every update branch and release every merged update
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW: ${{ inputs.workflow }}
+        run: |
+          gh api "repos/$REPOSITORY/branches" --paginate --jq '.[] | select(.name == "main" or (.name | startswith("renovate/"))) | "\(.name) \(.commit.sha)"' |
+          while read -r branch sha; do
+            # A merged update keeps its branch's commit, so the branch's own run must not count for main.
+            latest=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/$WORKFLOW/runs" -f branch="$branch" -f head_sha="$sha" \
+              --jq '.workflow_runs[0] | if . then "\(.conclusion) \(.run_attempt) \(.id)" else "none" end')
+            case "$latest" in
+            # GitHub occasionally answers a dispatch with HTTP 500; one delayed retry covers it.
+            none) gh workflow run "$WORKFLOW" --repo "$REPOSITORY" --ref "$branch" ||
+              { sleep 30; gh workflow run "$WORKFLOW" --repo "$REPOSITORY" --ref "$branch"; } ;;
+            # The runner's uplink can drop a registry connection; a revision gets one second attempt.
+            'failure 1 '*) gh run rerun "${latest##* }" --failed --repo "$REPOSITORY" ;;
+            esac
+          done

@@ -1165,15 +1165,16 @@ def changed_paths(root):
 def dispatch_updates(gh, repository):
     """Start the workflow for main and every update branch whose current commit has none; retry a failure once.
 
-    Pushes by the workflow token start nothing. A dropped connection on the runner fails a sound revision, so each
-    revision gets one second attempt.
+    Pushes by the workflow token start nothing. A merged update keeps its branch's commit, whose run only verified it,
+    so each branch counts its own runs. A dropped connection on the runner fails a sound revision, so each gets one
+    second attempt.
     """
     workflow = f'repos/{repository}/actions/workflows/{Path(WORKFLOW).name}/runs'
     branches = [('main', gh.api(f'repos/{repository}/commits/main')['sha'])]
     branches += [(ref['ref'].removeprefix('refs/heads/'), ref['object']['sha'])
                  for ref in gh.api(f'repos/{repository}/git/matching-refs/heads/renovate/')]
     for branch, revision in branches:
-        runs = [run for run in gh.api(f'{workflow}?head_sha={revision}&per_page=20')['workflow_runs']
+        runs = [run for run in gh.api(f'{workflow}?branch={branch}&head_sha={revision}&per_page=20')['workflow_runs']
                 if run['event'] in ('push', 'workflow_dispatch')]
         if not runs:
             dispatch(gh, repository, Path(WORKFLOW).name, branch)

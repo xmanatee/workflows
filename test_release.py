@@ -894,7 +894,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_every_unchecked_update_branch_and_merged_update_is_started_and_a_failure_retried_once(self):
         def run(number, conclusion='success', attempt=1, event='workflow_dispatch'):
             return {'id': number, 'conclusion': conclusion, 'run_attempt': attempt, 'event': event}
-        runs = {'main': [run(9, event='schedule'), run(8, event='repository_dispatch')], 'new': [], 'passed': [run(1)], 'running': [run(2, None)],
+        runs = {'main': [run(9, event='schedule'), run(8, event='repository_dispatch')], 'merged': [run(1)], 'new': [], 'passed': [run(1)], 'running': [run(2, None)],
                 'dropped': [run(3, 'failure')], 'broken': [run(4, 'failure', 2)]}
         class Runs:
             calls = []
@@ -903,10 +903,10 @@ class MaintenanceTests(unittest.TestCase):
                     self.calls.append((path.split('/actions/')[1], body))
                     return None
                 if path.endswith('/commits/main'):
-                    return {'sha': 'main'}
+                    return {'sha': 'merged'}
                 if '/git/matching-refs/' in path:
                     return [{'ref': 'refs/heads/renovate/' + name, 'object': {'sha': name}} for name in runs if name != 'main']
-                return {'workflow_runs': runs[re.search(r'head_sha=(\w+)', path)[1]]}
+                return {'workflow_runs': runs[re.search(r'branch=(?:renovate/)?(\w+)&head_sha=\w+', path)[1]]}
         gh = Runs()
         release.dispatch_updates(gh, 'owner/app')
         self.assertEqual(gh.calls, [('workflows/web-release.yml/dispatches', {'ref': 'main'}),
