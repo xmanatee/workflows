@@ -75,8 +75,15 @@ which the deployment gate requests through the edge and monitoring polls.
 
 ## Dependency audits and security fixes
 
-The config's `audit` argv is the dependency gate for both release verification
-and `python3 .release/deploy.py audit`. The weekly scheduled job runs that gate and
+Before it installs anything, release verification reads the committed lockfile's advisories
+from the pinned manager. It refuses a malicious package (CWE-506) anywhere, including build
+tools, and a high or critical vulnerability in production dependencies, whose code visitors
+receive. A vulnerable build tool is printed but does not stop a release: the live site was
+built with it as well, so refusing would only hold back its update. Keep build tools in
+`devDependencies`. A finding in shipped code without a compatible fix needs a reviewed entry
+in pnpm's `auditConfig.ignoreGhsas` that says why it cannot be reached.
+
+The config's `audit` argv is the weekly audit, `python3 .release/deploy.py audit`. The scheduled job runs it and
 the static standards against the committed lockfile with the pinned manager,
 without installing app dependencies, building or publishing; the dependency audit
 gets no credentials, and the token only checks publisher adoption.

@@ -1,10 +1,14 @@
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
+import inspect
 import re
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import tarfile
 import threading
 import sys
@@ -408,6 +412,62 @@ def policy(**directives):
 
 def conform(root, config):
     release.require(release.conform_static(root, config) + release.conform_bundle(root, config))
+
+
+class DependencyGateTests(unittest.TestCase):
+    """The managers' two JSON shapes, driven through an executable named like each manager."""
+    VITE = {'url': 'https://example.test/vite', 'title': 'Vite: dev server', 'severity': 'critical'}
+    MALWARE = {'url': 'https://example.test/bad', 'title': 'Malware in bad', 'severity': 'critical'}
+    DOM = {'url': 'https://example.test/dom', 'title': 'domutils: slow', 'severity': 'high'}
+    MINOR = {'url': 'https://example.test/minor', 'title': 'minor', 'severity': 'moderate'}
+
+    def gate(self, manager, everything, shipped, status=1):
+        flag = {'npm': '--omit=dev', 'pnpm': '--prod'}[manager]
+        def shape(entries):
+            if manager == 'pnpm':
+                return {'advisories': {str(i): {**e, 'cwe': 'CWE-506' if 'Malware' in e['title'] else 'CWE-116'} for i, e in enumerate(entries)}}
+            return {'vulnerabilities': {str(i): {'via': [{**e, 'cwe': ['CWE-506'] if 'Malware' in e['title'] else ['CWE-116']}, 'parent']}
+                                        for i, e in enumerate(entries)}}
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / manager
+            tool.write_text(f"""#!{sys.executable}
+import sys
+assert sys.argv[1:3] == ['audit', '--json'] and sys.argv[3:] in ([], [{flag!r}]), sys.argv
+print({json.dumps(shape(shipped))!r} if sys.argv[3:] else {json.dumps(shape(everything))!r})
+sys.exit({status})
+""")
+            tool.chmod(0o755)
+            with redirect_stdout(io.StringIO()) as printed:
+                release.gate_dependencies([str(tool)], directory, dict(os.environ))
+            return printed.getvalue()
+
+    def test_a_vulnerable_build_tool_is_reported_but_does_not_hold_back_a_release(self):
+        for manager in ('npm', 'pnpm'):
+            with self.subTest(manager=manager):
+                self.assertIn('Vite: dev server', self.gate(manager, [self.VITE, self.MINOR], [self.MINOR]))
+
+    def test_a_malicious_package_stops_the_release_even_among_build_tools(self):
+        for manager in ('npm', 'pnpm'):
+            with self.subTest(manager=manager), self.assertRaisesRegex(ValueError, 'malicious package: Malware in bad'):
+                self.gate(manager, [self.VITE, self.MALWARE], [])
+
+    def test_a_serious_vulnerability_in_shipped_code_stops_the_release(self):
+        for manager in ('npm', 'pnpm'):
+            with self.subTest(manager=manager), self.assertRaisesRegex(ValueError, 'high in shipped code: domutils'):
+                self.gate(manager, [self.VITE, self.DOM], [self.DOM])
+
+    def test_an_incomplete_report_is_a_failure_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / 'npm'
+            for output in ('{"message": "registry unavailable", "error": {}}', '', '[]'):
+                tool.write_text(f'#!/bin/sh\necho {shlex.quote(output)}\nexit 1\n')
+                tool.chmod(0o755)
+                with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, 'no complete report'):
+                    release.gate_dependencies([str(tool)], directory, dict(os.environ))
+
+    def test_the_gate_runs_before_anything_is_installed(self):
+        source = inspect.getsource(release.verify)
+        self.assertLess(source.index('gate_dependencies('), source.index("['ci']"))
 
 
 class ToolCacheTests(unittest.TestCase):

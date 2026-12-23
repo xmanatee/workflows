@@ -807,6 +807,40 @@ def require(issues):
         raise ValueError('Nonconforming application:\n' + '\n'.join(sorted(set(issues))))
 
 
+def dependency_findings(manager, project, environment, *scope):
+    """Advisories npm or pnpm reports for the committed lockfile; nothing is installed."""
+    process = subprocess.run([*manager, 'audit', '--json', *scope], cwd=project, env=environment, timeout=180,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        report = json.loads(process.stdout)
+        if 'advisories' in report:
+            advisories = list(report['advisories'].values())
+        else:
+            advisories = [via for package in report['vulnerabilities'].values() for via in package['via'] if isinstance(via, dict)]
+        return {(entry['url'], entry['title'], entry['severity'], 'CWE-506' in str(entry.get('cwe'))) for entry in advisories}
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError(f'The dependency audit returned no complete report (exit {process.returncode})') from error
+
+
+def gate_dependencies(manager, project, environment):
+    """Refuse malicious packages anywhere and serious vulnerabilities in what visitors receive.
+
+    It runs before installation, because a malicious package acts on install. A vulnerable build tool does not stop a
+    release: the live site was built with it too, so refusing would only hold back the update that fixes it.
+    """
+    everything = dependency_findings(manager, project, environment)
+    shipped = dependency_findings(manager, project, environment,
+                                  '--prod' if Path(manager[0]).name == 'pnpm' else '--omit=dev')
+    blocked = sorted({entry for entry in everything if entry[3]}
+                     | {entry for entry in shipped if entry[2] in ('high', 'critical')})
+    for url, title, severity, _ in sorted(everything - set(blocked)):
+        print(f'Not blocking, {severity}: {title} ({url})', flush=True)
+    if blocked:
+        raise ValueError('Dependencies block this release: ' + '; '.join(
+            ('malicious package' if malicious else severity + ' in shipped code') + f': {title} ({url})'
+            for url, title, severity, malicious in blocked))
+
+
 def audit(gh, root, revision, config):
     """Audit the committed lockfile, static standards and publisher adoption even when this revision already has a release."""
     adoptable = adoptable_publisher(gh, root, revision)
@@ -854,11 +888,11 @@ def verify(root, revision, repository, config, output, *, local=True):
                     environment[name] = value
         project = safe_path(source, config['workingDirectory']) if config.get('workingDirectory') else source
         manager = toolchain(source, environment, project)
+        gate_dependencies(manager, project, environment)
         install = ['ci'] if Path(manager[0]).name == 'npm' else ['install', '--frozen-lockfile']
         run([*manager, *install], cwd=project, env=environment)
         for command in [config.get('check', 'check'), *config.get('checks', [])]:
             run([*manager, 'run', command], cwd=project, env=environment, timeout=CHECK_TIMEOUT)
-        run([*manager, *config['audit']], cwd=project, env=environment, timeout=180)
         for command in config.get('beforeBuild', []):
             run([*manager, *command], cwd=project, env=environment)
         run([*manager, 'run', config.get('build', 'build')], cwd=project, env=environment)
