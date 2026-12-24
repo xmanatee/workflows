@@ -206,7 +206,7 @@ class PublicationTests(unittest.TestCase):
         manifest = {'repository': 'owner/app', 'revision': revision,
                     'images': {'app': 'ghcr.io/owner/app@sha256:' + 'b' * 64},
                     'qualification': {'policy': release.POLICY, 'platform': 'linux/amd64',
-                                      'sourceChecks': True, 'runtimeSmoke': True, 'vulnerabilityScan': True},
+                                      'sourceChecks': True, 'runtimeSmoke': True},
                     'health': [{'host': HEALTH['host'], 'path': '/', 'sha256': 'c' * 64, 'marker': HEALTH['marker']}]}
         def published(manifest):
             data = json.dumps(manifest).encode()
@@ -373,24 +373,20 @@ def conform(root, config):
 
 
 class DependencyGateTests(unittest.TestCase):
-    """The managers' two JSON shapes, driven through an executable named like each manager."""
+    """pnpm's report, driven through an executable that prints it."""
     VITE = {'url': 'https://example.test/vite', 'title': 'Vite: dev server', 'severity': 'critical'}
     MALWARE = {'url': 'https://example.test/bad', 'title': 'Malware in bad', 'severity': 'critical'}
     DOM = {'url': 'https://example.test/dom', 'title': 'domutils: slow', 'severity': 'high'}
     MINOR = {'url': 'https://example.test/minor', 'title': 'minor', 'severity': 'moderate'}
 
-    def gate(self, manager, everything, shipped, status=1):
-        flag = {'npm': '--omit=dev', 'pnpm': '--prod'}[manager]
+    def gate(self, everything, shipped, status=1):
         def shape(entries):
-            if manager == 'pnpm':
-                return {'advisories': {str(i): {**e, 'cwe': 'CWE-506' if 'Malware' in e['title'] else 'CWE-116'} for i, e in enumerate(entries)}}
-            return {'vulnerabilities': {str(i): {'via': [{**e, 'cwe': ['CWE-506'] if 'Malware' in e['title'] else ['CWE-116']}, 'parent']}
-                                        for i, e in enumerate(entries)}}
+            return {'advisories': {str(i): {**e, 'cwe': 'CWE-506' if 'Malware' in e['title'] else 'CWE-116'} for i, e in enumerate(entries)}}
         with tempfile.TemporaryDirectory() as directory:
-            tool = Path(directory) / manager
+            tool = Path(directory) / 'pnpm'
             tool.write_text(f"""#!{sys.executable}
 import sys
-assert sys.argv[1:3] == ['audit', '--json'] and sys.argv[3:] in ([], [{flag!r}]), sys.argv
+assert sys.argv[1:3] == ['audit', '--json'] and sys.argv[3:] in ([], ['--prod']), sys.argv
 print({json.dumps(shape(shipped))!r} if sys.argv[3:] else {json.dumps(shape(everything))!r})
 sys.exit({status})
 """)
@@ -400,23 +396,19 @@ sys.exit({status})
             return printed.getvalue()
 
     def test_a_vulnerable_build_tool_is_reported_but_does_not_hold_back_a_release(self):
-        for manager in ('npm', 'pnpm'):
-            with self.subTest(manager=manager):
-                self.assertIn('Vite: dev server', self.gate(manager, [self.VITE, self.MINOR], [self.MINOR]))
+        self.assertIn('Vite: dev server', self.gate([self.VITE, self.MINOR], [self.MINOR]))
 
     def test_a_malicious_package_stops_the_release_even_among_build_tools(self):
-        for manager in ('npm', 'pnpm'):
-            with self.subTest(manager=manager), self.assertRaisesRegex(ValueError, 'malicious package: Malware in bad'):
-                self.gate(manager, [self.VITE, self.MALWARE], [])
+        with self.assertRaisesRegex(ValueError, 'malicious package: Malware in bad'):
+            self.gate([self.VITE, self.MALWARE], [])
 
     def test_a_serious_vulnerability_in_shipped_code_stops_the_release(self):
-        for manager in ('npm', 'pnpm'):
-            with self.subTest(manager=manager), self.assertRaisesRegex(ValueError, 'high in shipped code: domutils'):
-                self.gate(manager, [self.VITE, self.DOM], [self.DOM])
+        with self.assertRaisesRegex(ValueError, 'high in shipped code: domutils'):
+            self.gate([self.VITE, self.DOM], [self.DOM])
 
     def test_an_incomplete_report_is_a_failure_not_a_pass(self):
         with tempfile.TemporaryDirectory() as directory:
-            tool = Path(directory) / 'npm'
+            tool = Path(directory) / 'pnpm'
             for output in ('{"message": "registry unavailable", "error": {}}', '', '[]'):
                 tool.write_text(f'#!/bin/sh\necho {shlex.quote(output)}\nexit 1\n')
                 tool.chmod(0o755)
@@ -425,11 +417,11 @@ sys.exit({status})
 
     def test_the_gate_runs_before_anything_is_installed(self):
         steps = []
-        with patch.object(release, 'toolchain', return_value=['/tools/npm']), \
+        with patch.object(release, 'toolchain', return_value=['/tools/pnpm']), \
                 patch.object(release, 'gate_dependencies', side_effect=lambda *_: steps.append('gate')), \
                 patch.object(release, 'run', side_effect=lambda args, **_: steps.append(args[1:])):
             release.install(Path('/app'), {}, {})
-        self.assertEqual(steps, ['gate', ['ci']])
+        self.assertEqual(steps, ['gate', ['install', '--frozen-lockfile']])
 
 
 class ToolCacheTests(unittest.TestCase):
@@ -558,11 +550,11 @@ class ConformTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        self.write('package.json', json.dumps({'private': True, 'packageManager': 'npm@12.2.0', 'scripts': {
+        self.write('package.json', json.dumps({'private': True, 'packageManager': 'pnpm@12.11.2', 'scripts': {
             'check': 'tsc', 'build': 'vite build', 'check:all': 'python3 ../../tools/heavy -- npm run check'}}))
-        self.write('package-lock.json', '{}')
+        self.write('pnpm-lock.yaml', '')
         self.write('.nvmrc', '22.23.4')
-        self.write('.npmrc', 'min-release-age=7\n')
+        self.write('pnpm-workspace.yaml', 'minimumReleaseAge: 10080\n')
         self.write('nginx.conf', NGINX)
         self.write('dist/index.html', '<title>Application</title><script src="/assets/a.js"></script>'
                    '<link rel="stylesheet" href="/a.css">')
@@ -661,7 +653,7 @@ class ConformTests(unittest.TestCase):
         self.assertEqual(release.conform_nginx(self.root, CONFIG), [])
 
     def test_required_scripts_and_the_heavy_wrapper(self):
-        self.write('package.json', json.dumps({'private': True, 'packageManager': 'npm@12.2.0', 'scripts': {'check': 'tsc'}}))
+        self.write('package.json', json.dumps({'private': True, 'packageManager': 'pnpm@12.11.2', 'scripts': {'check': 'tsc'}}))
         issues = release.conform_scripts(self.root, CONFIG)
         self.assertIn('Missing package script: build', issues)
         self.assertTrue(any('tools/heavy' in issue for issue in issues))
@@ -678,18 +670,19 @@ class ConformTests(unittest.TestCase):
         self.assertEqual(release.conform_scripts(self.root, CONFIG), [])
 
     def test_package_manager_toolchain_and_cooldown(self):
-        self.write('pnpm-lock.yaml', '')
+        self.write('package-lock.json', '{}')
         (self.root / '.nvmrc').unlink()
-        (self.root / '.npmrc').write_text('min-release-age=0\n')
+        self.write('pnpm-workspace.yaml', 'minimumReleaseAge: 0\n')
         self.assertEqual(len(release.conform_package(self.root, self.root, CONFIG)), 3)
-        self.write('package.json', json.dumps({'packageManager': 'npm@12', 'scripts': {}}))
-        self.assertTrue(release.conform_package(self.root, self.root, CONFIG)[-1].startswith('Pin exactly one'))
+        for manager in ('pnpm@12', 'npm@12.2.0', 'yarn@4.12.0'):
+            self.write('package.json', json.dumps({'packageManager': manager, 'scripts': {}}))
+            with self.subTest(manager=manager):
+                self.assertEqual(release.conform_package(self.root, self.root, CONFIG)[-1],
+                                 'Pin pnpm to an exact version in packageManager')
 
     def test_pnpm_cooldown_and_private_workspace_packages(self):
         self.write('package.json', json.dumps({'private': True, 'packageManager': 'pnpm@12.11.2', 'scripts': {}}))
-        (self.root / 'package-lock.json').rename(self.root / 'pnpm-lock.yaml')
         self.write('packages/a/package.json', '{}')
-        self.write('pnpm-workspace.yaml', 'minimumReleaseAge: 10080\n')
         self.assertEqual(release.conform_package(self.root, self.root, CONFIG), ['packages/a/package.json must declare private: true'])
         self.write('packages/a/package.json', '{"private": true}')
         self.assertEqual(release.conform_package(self.root, self.root, CONFIG), [])
@@ -908,8 +901,8 @@ class MaintenanceTests(unittest.TestCase):
         (self.root / '.release/deploy.py').write_text(release.deploy_command('a' * 40, 'b' * 64))
         (self.root / release.WORKFLOW).parent.mkdir(parents=True)
         (self.root / release.WORKFLOW).write_text(release.TEMPLATE)
-        (self.root / 'package.json').write_text('{"packageManager": "npm@12.2.0"}\n')
-        (self.root / 'package-lock.json').write_text('{"vulnerable":true}\n')
+        (self.root / 'package.json').write_text('{"packageManager": "pnpm@12.11.2"}\n')
+        (self.root / 'pnpm-lock.yaml').write_text('vulnerable: true\n')
         (self.root / '.gitignore').write_text('ignored/\n')
         self.git('add', '--all')
         self.git('commit', '--quiet', '-m', 'Application')
@@ -918,11 +911,12 @@ class MaintenanceTests(unittest.TestCase):
     def head(self):
         return self.git('rev-parse', 'HEAD')
 
-    def test_every_unchecked_update_branch_and_merged_update_is_started_and_a_failure_retried_once(self):
+    def test_every_unchecked_update_branch_and_merged_update_is_started_and_an_unfinished_one_retried_once(self):
         def run(number, conclusion='success', attempt=1, event='workflow_dispatch'):
             return {'id': number, 'conclusion': conclusion, 'run_attempt': attempt, 'event': event}
         runs = {'main': [run(9, event='schedule'), run(8, event='repository_dispatch')], 'merged': [run(1)], 'new': [], 'passed': [run(1)], 'running': [run(2, None)],
-                'dropped': [run(3, 'failure')], 'broken': [run(4, 'failure', 2)]}
+                'dropped': [run(3, 'failure')], 'broken': [run(4, 'failure', 2)], 'replaced': [run(5, 'cancelled')],
+                'slow': [run(6, 'timed_out')], 'stopped': [run(7, 'cancelled', 2)]}
         class Runs:
             calls = []
             def api(self, path, method='GET', body=None, **options):
@@ -938,7 +932,7 @@ class MaintenanceTests(unittest.TestCase):
         release.dispatch_updates(gh, 'owner/app')
         self.assertEqual(gh.calls, [('workflows/web-release.yml/dispatches', {'ref': 'main'}),
                                     ('workflows/web-release.yml/dispatches', {'ref': 'renovate/new'}),
-                                    ('runs/3/rerun-failed-jobs', {})])
+                                    ('runs/3/rerun', {}), ('runs/5/rerun', {}), ('runs/6/rerun', {})])
 
     def publisher_release(self, ref, sha256, *, immutable=True, template=release.TEMPLATE, deploy=release.DEPLOY):
         data = json.dumps({'ref': ref, 'sha256': sha256, 'template': hashlib.sha256(template.encode()).hexdigest(),
@@ -1022,6 +1016,27 @@ class BackendTests(unittest.TestCase):
                 release.deploy_backend(Path('/app'), 'HEAD', {'backend': 'deploy:convex'})
 
 
+class VerificationTests(unittest.TestCase):
+    def test_only_the_build_receives_provider_keys_and_nothing_receives_a_publishing_credential(self):
+        seen = {}
+        def run(args, cwd=None, env=None, **options):
+            seen[args[-1]] = {name for name in release.CREDENTIALS if name in env}
+            if args[-1] == 'build':
+                (cwd / 'dist').mkdir()
+                (cwd / 'dist/index.html').write_text('site')
+        def source(root, revision, destination, *rest):
+            (destination / 'nginx.conf').write_text('')
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(release, 'archive_source', side_effect=source), patch.object(release, 'run', side_effect=run), \
+                patch.object(release, 'toolchain', return_value=['/tools/pnpm']), patch.object(release, 'gate_dependencies'), \
+                patch.object(release, 'scan_source'), patch.object(release, 'conform_repository', return_value=[]), \
+                patch.object(release, 'conform_static', return_value=[]), patch.object(release, 'conform_bundle', return_value=[]), \
+                patch.dict(release.os.environ, dict.fromkeys(release.CREDENTIALS, 'fixture')):
+            release.verify(Path('/app'), 'a' * 40, 'owner/app',
+                           {'dist': 'dist', 'required': ['dist/index.html'], 'beforeBuild': [['run', 'sbom']]}, Path(directory) / 'output')
+        self.assertEqual(seen, {'--frozen-lockfile': set(), 'check': set(), 'sbom': set(), 'build': set(release.PROVIDER_KEYS)})
+
+
 class AdmissionTests(unittest.TestCase):
     def test_local_heavy_operations_queue_through_the_monorepo_admission(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1050,7 +1065,7 @@ class WorkflowTests(unittest.TestCase):
     def test_the_template_is_the_only_release_workflow_and_calls_only_the_deploy_command(self):
         commands = re.findall(r'^\s+run: (.*)$', release.TEMPLATE, re.M)
         self.assertEqual({command.split()[2] for command in commands},
-                         {'status', 'verify', 'deploy-backend', 'publish', 'refresh', 'audit', 'dispatch-updates', 'checkout-inputs'})
+                         {'status', 'verify', 'deploy-backend', 'publish', 'refresh', 'audit', 'dispatch-updates', 'request-merge', 'checkout-inputs'})
         self.assertTrue(all(command.startswith('python3 .release/deploy.py ') for command in commands))
         self.assertNotIn(release.LEGACY_CALLER, release.TEMPLATE)
 

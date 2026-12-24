@@ -23,14 +23,15 @@ Local `deploy`, `verify` and `publish` queue behind the monorepo's
 `release.py` at `REF` from this public repository and checks `SHA256`. Every
 application commits `.github/workflows/web-release.yml` byte for byte as
 `python3 .release/deploy.py template` prints it; its steps only call the deploy
-command (`status`, `verify`, `deploy-backend`, `publish`, `refresh`, `dispatch-updates`, `audit`).
+command (`status`, `verify`, `deploy-backend`, `publish`, `request-merge`, `refresh`, `dispatch-updates`, `audit`).
 Private repositories have no GitHub-hosted minutes or artifact storage, so their jobs
 run on the owner's self-hosted `ci-web` guest (servers inventory `builders`); public
 sources, listed in `HOSTED_REPOSITORIES` and nowhere else, keep hosted runners. A job
 verifies and publishes in one checkout and passes nothing to another job. Jobs
-administer their guest, so separate jobs would not isolate the write token; within a
-job, dependency code still runs without credentials, and `publish` and
-`refresh` install and build nothing.
+administer their guest, so nothing within a job contains malicious code: the release-age
+cooldown and the dependency gate keep it out, and the guest is all it reaches besides that
+job's credentials. Within a job, installation and checks receive no credential, the build
+alone receives the provider keys, and `publish` and `refresh` install and build nothing.
 After its tests, this repository's CI publishes an immutable `publisher-<commit>`
 release carrying `publisher.json` (`ref`, `sha256`, and the `template` and `deploy`
 command digests). The daily `refresh` step adopts the newest such release that
@@ -49,10 +50,9 @@ working trees, for an application that must change in the same commit. A commit 
 `conform` has two parts. The static part needs no install or build and runs in
 every verification and in the daily audit: package scripts (`check`
 stays light; `check:all` and every heavy entrypoint such as bench, e2e, browser or
-image-build scripts run through `tools/heavy`), one exact package manager and
-lockfile, private packages, the uniform 7-day release-age cooldown
-(`min-release-age=7` in `.npmrc`, or `minimumReleaseAge: 10080` in
-`pnpm-workspace.yaml`), health declarations, the committed CI
+image-build scripts run through `tools/heavy`), pnpm at one exact version with its
+lockfile alone, private packages, the uniform 7-day release-age cooldown
+(`minimumReleaseAge: 10080` in `pnpm-workspace.yaml`), health declarations, the committed CI
 template and deploy command, and the nginx Content-Security-Policy. The bundle
 part runs after the build: no telemetry or external index assets, every health
 marker present, and the event client present when `browserEvents` is true.
@@ -87,10 +87,10 @@ in pnpm's `auditConfig.ignoreGhsas` that says why it cannot be reached.
 The daily `maintain` job runs [Renovate](default.json) in each application with the workflow
 token alone; `gh api repos/xmanatee/<app>/dispatches -f event_type=maintain` starts it now.
 Routine updates arrive as one branch a week; a security update gets its own
-branch at once, although npm and pnpm refuse any version younger than the project's seven-day
+branch at once, although pnpm refuses any version younger than the project's seven-day
 cooldown, so a fresh fix waits for that age. The job starts this same workflow on every update
-branch, which verifies but never publishes there, and Renovate merges a branch that passed on
-its next run; `dispatch-updates` then releases main. Majors move by hand. Renovate reads the pull request
+branch, which verifies but never publishes there. A branch that passed starts the job again
+(`request-merge`), Renovate merges it and `dispatch-updates` releases main. Majors move by hand. Renovate reads the pull request
 list although it opens none, so the repository keeps pull requests enabled. Renovate must update
 only what verification covers: a repository with other products lists its site's paths in
 `includePaths` of its own `renovate.json`. `audit` ends the job by applying the dependency gate
@@ -129,7 +129,7 @@ dependency/license/SBOM gates, builds once, checks required output and hashes th
 artifact. The image is a transport: it holds the site's files and `nginx.conf` and no
 operating system or server, so there is nothing in it to patch or scan. Jump serves the
 files of every application with its one stock nginx, and qualification serves the exact
-digest's files with the stock nginx pinned in `release.py`. Failed qualification never
+digest's files with the same stock nginx branch. Failed qualification never
 becomes a deployable release. Images must be private. Provider build credentials stay
 local or in the existing GitHub secrets.
 

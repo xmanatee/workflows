@@ -10,7 +10,7 @@
   "minimumReleaseAge": "7 days",
   "internalChecksFilter": "strict",
   "vulnerabilityAlerts": {
-    "description": "Raised at once and alone. npm and pnpm still refuse a version younger than each project's own seven-day cooldown.",
+    "description": "Raised at once and alone. pnpm still refuses a version younger than each project's own seven-day cooldown.",
     "prCreation": "status-success"
   },
   "packageRules": [

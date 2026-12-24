@@ -31,11 +31,14 @@ PUBLISHER = 'xmanatee/workflows'
 WORKFLOW = '.github/workflows/web-release.yml'
 LEGACY_CALLER = 'xmanatee/workflows/.github/workflows/publish-static.yml'
 COOLDOWN_DAYS = 7
+PNPM = re.compile(r'pnpm@(\d+\.\d+\.\d+)')
 BOT = ('github-actions[bot]', '41898282+github-actions[bot]@users.noreply.github.com')
-CREDENTIALS = ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'OPENAI_API_KEY', 'ELEVENLABS_API_KEY', 'HOL_UNLOCK_CODE',
-               'CONVEX_DEPLOY_KEY')
-# Jump serves every application with its own stock nginx; this one only qualifies a release's files and nginx.conf.
-NGINX = 'docker.io/library/nginx:1.30.7-alpine-slim@sha256:8c950211a641ec5b23f265450517001f6bcca533666120ebe36cb4cff3d00a55'
+# What a build may put into its output; installation and checks run without it.
+PROVIDER_KEYS = ('OPENAI_API_KEY', 'ELEVENLABS_API_KEY', 'HOL_UNLOCK_CODE')
+CREDENTIALS = ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'CONVEX_DEPLOY_KEY', *PROVIDER_KEYS)
+# Jump serves every application with its own stock nginx of this branch, which only qualifies a release's files and
+# nginx.conf here. The tag follows the branch, because a new digest in this file would rebuild every application.
+NGINX = 'docker.io/library/nginx:1.30-alpine-slim'
 LEAKS = {
     ('Darwin', 'arm64'): ('darwin_arm64', 'b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5'),
     ('Darwin', 'x86_64'): ('darwin_x64', 'dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709'),
@@ -129,6 +132,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .release/deploy.py publish --artifact "$RUNNER_TEMP/artifact"
+      - name: Have Renovate merge the update that passed
+        if: startsWith(github.ref, 'refs/heads/renovate/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .release/deploy.py request-merge
   maintain:
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","repository_dispatch"]'), github.event_name)
     runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
@@ -364,7 +372,7 @@ def completed(gh, repository, revision, config):
             or manifest.get('channel') != config.get('channel')
             or qualification.get('policy') != POLICY
             or qualification.get('platform') != 'linux/amd64'
-            or any(qualification.get(gate) is not True for gate in ('sourceChecks', 'runtimeSmoke', 'vulnerabilityScan'))
+            or any(qualification.get(gate) is not True for gate in ('sourceChecks', 'runtimeSmoke'))
             or set(manifest.get('images', {})) != {'app'}
             or not re.fullmatch(re.escape(config['image']) + r'@sha256:[a-f0-9]{64}',
                                 manifest.get('images', {}).get('app', ''))
@@ -409,9 +417,10 @@ def toolchain(root, environment, project=None):
     package = json.loads(((project or root) / 'package.json').read_text())
     if package.get('private') is not True:
         raise ValueError('Application packages must be private')
-    manager, version = package['packageManager'].split('@')
-    if manager not in ('npm', 'pnpm') or not re.fullmatch(r'\d+\.\d+\.\d+', version):
-        raise ValueError('Pin npm or pnpm to an exact version')
+    pinned = PNPM.fullmatch(package.get('packageManager', ''))
+    if not pinned:
+        raise ValueError('Pin pnpm to an exact version in packageManager')
+    version = pinned[1]
     tools = CACHE / 'tools'
     tools.mkdir(parents=True, exist_ok=True)
     # Fresh registry metadata and a fresh dependency cache cannot inherit a poisoned restored cache. pnpm 12's
@@ -419,17 +428,17 @@ def toolchain(root, environment, project=None):
     with tempfile.TemporaryDirectory(prefix='app-manager-cache-') as cache:
         bootstrap = {**environment, 'npm_config_cache': cache, 'npm_config_registry': 'https://registry.npmjs.org/',
                      'npm_config_userconfig': os.devnull, 'npm_config_ignore_scripts': 'false'}
-        with urllib.request.urlopen(f'https://registry.npmjs.org/{manager}/{version}', timeout=60) as response:
+        with urllib.request.urlopen(f'https://registry.npmjs.org/pnpm/{version}', timeout=60) as response:
             metadata = json.load(response)
         dist = metadata['dist']
         algorithm, _, expected = dist['integrity'].partition('-')
-        if (metadata['name'] != manager or metadata['version'] != version or algorithm != 'sha512'
+        if (metadata['name'] != 'pnpm' or metadata['version'] != version or algorithm != 'sha512'
                 or not dist['tarball'].startswith('https://registry.npmjs.org/')):
-            raise ValueError(f'{manager}@{version} must come from the npm registry with a sha512 integrity')
-        tarball = verified_download(tools / f'{manager}-{version}.tgz', dist['tarball'],
+            raise ValueError(f'pnpm@{version} must come from the npm registry with a sha512 integrity')
+        tarball = verified_download(tools / f'pnpm-{version}.tgz', dist['tarball'],
                                     lambda data: base64.b64encode(hashlib.sha512(data).digest()).decode() == expected)
         # Reinstall from the verified tarball every time, so nothing in a restored install tree runs.
-        install = tools / (manager + '-' + version)
+        install = tools / ('pnpm-' + version)
         shutil.rmtree(install, ignore_errors=True)
         install.mkdir()
         # npm matches file-tarball script permissions by source, not by the package's self-reported name/version.
@@ -437,7 +446,7 @@ def toolchain(root, environment, project=None):
             'allowScripts': {'file:' + str(tarball): True}}) + '\n')
         run(['npm', 'install', '--prefix', install, '--include=optional', '--no-package-lock',
              '--strict-allow-scripts', '--no-audit', '--no-fund', tarball], cwd=install, env=bootstrap)
-    executable = install / 'node_modules/.bin' / manager
+    executable = install / 'node_modules/.bin/pnpm'
     # Nested package scripts must use the same pinned manager.
     environment['PATH'] = str(install / 'node_modules/.bin') + os.pathsep + environment['PATH']
     return [str(executable)]
@@ -509,7 +518,6 @@ TELEMETRY = ('googletagmanager', 'google-analytics', 'analytics.google.com', 'se
              '@segment/', 'mixpanel', 'posthog', 'sentry.io', '@sentry/', 'hotjar', 'clarity.ms', 'datadoghq',
              '@datadog/', 'amplitude.com', '@amplitude/', 'amplitude-js', 'bugsnag', 'fullstory', 'logrocket',
              'measurementid', 'appcenter', 'flurry', 'instabug')
-LOCKFILES = {'npm': 'package-lock.json', 'pnpm': 'pnpm-lock.yaml'}
 
 
 def task_text(file, task, seen):
@@ -558,28 +566,24 @@ def conform_package(root, project, config):
     if not (root / '.nvmrc').is_file():
         issues.append('Missing .nvmrc')
     package = json.loads((project / 'package.json').read_text())
-    manager = re.fullmatch(r'(npm|pnpm)@\d+\.\d+\.\d+', package.get('packageManager', ''))
+    manager = PNPM.fullmatch(package.get('packageManager', ''))
     if not manager:
-        return issues + ['Pin exactly one package manager (npm or pnpm) to an exact version in packageManager']
-    manager, major = manager.group(1), int(package['packageManager'].split('@')[1].split('.')[0])
-    if manager == 'pnpm' and major < 11:
+        return issues + ['Pin pnpm to an exact version in packageManager']
+    if int(manager[1].split('.')[0]) < 11:
         issues.append('Pin pnpm 11 or newer')
     lockfiles = [name for name in ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb')
                  if (project / name).exists()]
-    if lockfiles != [LOCKFILES[manager]]:
-        issues.append(f'Expected only {LOCKFILES[manager]} for {manager}, found {lockfiles}')
+    if lockfiles != ['pnpm-lock.yaml']:
+        issues.append(f'Expected only pnpm-lock.yaml, found {lockfiles}')
     for found in [project / 'package.json', *project.glob('*/package.json'), *project.glob('packages/*/package.json'),
                   *project.glob('apps/*/package.json')]:
         if json.loads(found.read_text()).get('private') is not True:
             issues.append(f'{found.relative_to(root)} must declare private: true')
-    # One uniform cooldown: npm counts days, pnpm minutes. Security fixes resolve under the same rule.
-    name, pattern = {'npm': ('.npmrc', rf'^min-release-age\s*=\s*{COOLDOWN_DAYS}\s*$'),
-                     'pnpm': ('pnpm-workspace.yaml', rf'^minimumReleaseAge:\s*{COOLDOWN_DAYS * 1440}\s*$')}[manager]
-    if not any(re.search(pattern, (directory / name).read_text(), re.M)
-               for directory in (project, root) if (directory / name).is_file()):
-        issues.append(f'Configure the uniform {COOLDOWN_DAYS}-day release-age cooldown '
-                      f'(min-release-age={COOLDOWN_DAYS} in .npmrc for npm, minimumReleaseAge: {COOLDOWN_DAYS * 1440} '
-                      'in pnpm-workspace.yaml for pnpm)')
+    # One uniform cooldown, in minutes. Security fixes resolve under the same rule.
+    cooldown = f'minimumReleaseAge: {COOLDOWN_DAYS * 1440}'
+    if not any(re.search(rf'^{cooldown}\s*$', (directory / 'pnpm-workspace.yaml').read_text(), re.M)
+               for directory in (project, root) if (directory / 'pnpm-workspace.yaml').is_file()):
+        issues.append(f'Configure the uniform {COOLDOWN_DAYS}-day release-age cooldown ({cooldown} in pnpm-workspace.yaml)')
     return issues
 
 
@@ -800,16 +804,12 @@ def require(issues):
 
 
 def dependency_findings(manager, project, environment, *scope):
-    """Advisories npm or pnpm reports for the committed lockfile; nothing is installed."""
+    """Advisories pnpm reports for the committed lockfile; nothing is installed."""
     process = subprocess.run([*manager, 'audit', '--json', *scope], cwd=project, env=environment, timeout=180,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     try:
-        report = json.loads(process.stdout)
-        if 'advisories' in report:
-            advisories = list(report['advisories'].values())
-        else:
-            advisories = [via for package in report['vulnerabilities'].values() for via in package['via'] if isinstance(via, dict)]
-        return {(entry['url'], entry['title'], entry['severity'], 'CWE-506' in str(entry.get('cwe'))) for entry in advisories}
+        return {(entry['url'], entry['title'], entry['severity'], 'CWE-506' in str(entry.get('cwe')))
+                for entry in json.loads(process.stdout)['advisories'].values()}
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise RuntimeError(f'The dependency audit returned no complete report (exit {process.returncode})') from error
 
@@ -821,8 +821,7 @@ def gate_dependencies(manager, project, environment):
     release: the live site was built with it too, so refusing would only hold back the update that fixes it.
     """
     everything = dependency_findings(manager, project, environment)
-    shipped = dependency_findings(manager, project, environment,
-                                  '--prod' if Path(manager[0]).name == 'pnpm' else '--omit=dev')
+    shipped = dependency_findings(manager, project, environment, '--prod')
     blocked = sorted({entry for entry in everything if entry[3]}
                      | {entry for entry in shipped if entry[2] in ('high', 'critical')})
     for url, title, severity, _ in sorted(everything - set(blocked)):
@@ -849,12 +848,11 @@ def audit(root, revision, config):
 
 
 def install(source, config, environment):
-    """Install the committed dependencies after their gate; return the pinned package manager and its project."""
+    """Install the committed dependencies after their gate; return the pinned pnpm and its project."""
     project = safe_path(source, config['workingDirectory']) if config.get('workingDirectory') else source
     manager = toolchain(source, environment, project)
     gate_dependencies(manager, project, environment)
-    arguments = ['ci'] if Path(manager[0]).name == 'npm' else ['install', '--frozen-lockfile']
-    run([*manager, *arguments], cwd=project, env=environment)
+    run([*manager, 'install', '--frozen-lockfile'], cwd=project, env=environment)
     return manager, project
 
 
@@ -875,11 +873,10 @@ def deploy_backend(root, revision, config):
 
 
 def verify(root, revision, repository, config, output, *, local=True):
-    environment = {**os.environ, **config.get('environment', {}), **SAFE_ENV, 'SOURCE_REVISION': revision}
     # Verification never receives publisher credentials, including through gh's keychain.
-    for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN'):
-        environment.pop(key, None)
-    environment['GH_CONFIG_DIR'] = str(output / 'no-github-credentials')
+    environment = {**{k: v for k, v in os.environ.items() if k not in CREDENTIALS}, **config.get('environment', {}), **SAFE_ENV,
+                   'SOURCE_REVISION': revision, 'GH_CONFIG_DIR': str(output / 'no-github-credentials')}
+    provider_keys = {k: os.environ[k] for k in PROVIDER_KEYS if k in os.environ}
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix='app-source-') as temporary:
         source = Path(temporary)
@@ -906,7 +903,7 @@ def verify(root, revision, repository, config, output, *, local=True):
             run([*manager, 'run', command], cwd=project, env=environment, timeout=CHECK_TIMEOUT)
         for command in config.get('beforeBuild', []):
             run([*manager, *command], cwd=project, env=environment)
-        run([*manager, 'run', config.get('build', 'build')], cwd=project, env=environment)
+        run([*manager, 'run', config.get('build', 'build')], cwd=project, env={**environment, **provider_keys})
         for relative in config['required']:
             if not safe_path(source, relative).is_file() or not safe_path(source, relative).stat().st_size:
                 raise ValueError('Required build output missing: ' + relative)
@@ -1081,7 +1078,7 @@ def publish(gh, repository, revision, config, output, qualifier):
                 raise ValueError('Main advanced during qualification; release its newer revision instead')
             manifest = {'repository': repository, 'revision': revision, 'images': {'app': image},
                         'qualification': {'policy': POLICY, 'platform': 'linux/amd64',
-                                          'sourceChecks': True, 'runtimeSmoke': True, 'vulnerabilityScan': True},
+                                          'sourceChecks': True, 'runtimeSmoke': True},
                         'health': health}
             if config.get('channel'):
                 manifest['channel'] = config['channel']
@@ -1165,11 +1162,11 @@ def changed_paths(root):
 
 
 def dispatch_updates(gh, repository):
-    """Start the workflow for main and every update branch whose current commit has none; retry a failure once.
+    """Start the workflow for main and every update branch whose current commit has none; retry an unfinished one once.
 
     Pushes by the workflow token start nothing. A merged update keeps its branch's commit, whose run only verified it,
     so each branch counts its own runs. A dropped connection on the runner fails a sound revision, so each gets one
-    second attempt.
+    second attempt. GitHub cancels a job that outlasts its limit and a queued run that a newer one, such as this one, replaces.
     """
     workflow = f'repos/{repository}/actions/workflows/{Path(WORKFLOW).name}/runs'
     branches = [('main', gh.api(f'repos/{repository}/commits/main')['sha'])]
@@ -1180,8 +1177,13 @@ def dispatch_updates(gh, repository):
                 if run['event'] in ('push', 'workflow_dispatch')]
         if not runs:
             dispatch(gh, repository, Path(WORKFLOW).name, branch)
-        elif runs[0]['conclusion'] == 'failure' and runs[0]['run_attempt'] == 1:
-            gh.api(f'repos/{repository}/actions/runs/{runs[0]["id"]}/rerun-failed-jobs', 'POST', {})
+        elif runs[0]['conclusion'] in ('failure', 'cancelled', 'timed_out') and runs[0]['run_attempt'] == 1:
+            gh.api(f'repos/{repository}/actions/runs/{runs[0]["id"]}/rerun', 'POST', {})
+
+
+def request_merge(gh, repository):
+    """Run maintenance now: a verified update merges before main moves again and forces another verification."""
+    gh.api(f'repos/{repository}/dispatches', 'POST', {'event_type': 'maintain'})
 
 
 def latest_publisher(gh):
@@ -1314,8 +1316,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', nargs='?', default='deploy', choices=[
-        'deploy', 'status', 'verify', 'deploy-backend', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'checkout-inputs',
-        'template', 'adopt'])
+        'deploy', 'status', 'verify', 'deploy-backend', 'publish', 'conform', 'audit', 'refresh', 'dispatch-updates', 'request-merge',
+        'checkout-inputs', 'template', 'adopt'])
     parser.add_argument('targets', nargs='*', type=Path, help='application roots for adopt; none means every application')
     parser.add_argument('--root', type=Path, default=Path.cwd())
     parser.add_argument('--artifact', type=Path)
@@ -1358,6 +1360,8 @@ def main():
         return refresh(gh, root, revision, repository)
     if options.operation == 'dispatch-updates':
         return dispatch_updates(gh, repository)
+    if options.operation == 'request-merge':
+        return request_merge(gh, repository)
     require_private_package(gh, repository, config)
     done = completed(gh, repository, revision, config)
     if options.operation == 'status':
