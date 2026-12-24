@@ -1,6 +1,8 @@
 name: Renovate
 # For repositories that verify and release with a workflow of their own; web applications run Renovate in web-release.yml.
-# Renovate moves pins on branches; each branch reaches main only after the named workflow passes on it.
+# Renovate moves pins on branches; each branch reaches main only after the named workflow passes on it. The caller also
+# runs on repository_dispatch `maintain`, which that workflow sends when an update branch passes, so the update merges
+# before main moves again and forces another verification.
 on:
   workflow_call:
     inputs:
@@ -45,6 +47,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           WORKFLOW: ${{ inputs.workflow }}
+        # Named explicitly, bash also fails when the branch list does.
+        shell: bash
         run: |
           gh api "repos/$REPOSITORY/branches" --paginate --jq '.[] | select(.name == "main" or (.name | startswith("renovate/"))) | "\(.name) \(.commit.sha)"' |
           while read -r branch sha; do
@@ -57,5 +61,7 @@ jobs:
               { sleep 30; gh workflow run "$WORKFLOW" --repo "$REPOSITORY" --ref "$branch"; } ;;
             # The runner's uplink can drop a registry connection; a revision gets one second attempt.
             'failure 1 '*) gh run rerun "${latest##* }" --failed --repo "$REPOSITORY" ;;
+            # GitHub cancels a job that outlasts its limit and a queued run that a newer one replaces.
+            'cancelled 1 '*|'timed_out 1 '*) gh run rerun "${latest##* }" --repo "$REPOSITORY" ;;
             esac
           done
