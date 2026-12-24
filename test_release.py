@@ -528,7 +528,12 @@ class ToolCacheTests(unittest.TestCase):
     def test_checks_outlast_the_slowest_guest_suite_within_the_job(self):
         self.assertEqual(release.CHECK_TIMEOUT, 1800)
         self.assertEqual(len(re.findall(r'timeout=CHECK_TIMEOUT', Path(release.__file__).read_text())), 1)
-        self.assertLess(release.CHECK_TIMEOUT, 60 * 60)
+        step = release.TEMPLATE.split('- name: Qualify committed source', 1)[1].split('- name:', 1)[0]
+        limit = int(re.search(r'timeout-minutes: (\d+)', step)[1])
+        self.assertLess(release.CHECK_TIMEOUT, limit * 60)
+        # Jobs start on ci-web and then wait for its lock, at most three hours (servers machines/workstation/ci/job-lock.py).
+        for job in re.findall(r'^    timeout-minutes: (\d+)$', release.TEMPLATE, re.M):
+            self.assertGreaterEqual(int(job), limit + 180)
 
     def test_ci_checks_out_only_declared_build_submodules(self):
         self.assertNotIn('submodules: true', release.TEMPLATE)

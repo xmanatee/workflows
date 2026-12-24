@@ -51,7 +51,7 @@ ACTIONLINT = {
     ('Linux', 'aarch64'): ('linux_arm64', '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'),
     ('Linux', 'x86_64'): ('linux_amd64', '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'),
 }
-# Application checks on the 4-CPU CI guest take up to ~10 minutes (Sups); jobs stop at 60.
+# Application checks on the 4-CPU CI guest take up to ~10 minutes (Sups); the step stops at 60.
 CHECK_TIMEOUT = 1800
 CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'app-releases'
 SAFE_ENV = {'DO_NOT_TRACK': '1', 'NEXT_TELEMETRY_DISABLED': '1', 'ASTRO_TELEMETRY_DISABLED': '1',
@@ -84,7 +84,8 @@ jobs:
   release:
     if: contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/renovate/'))
     runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
-    timeout-minutes: 60
+    # A job on ci-web can wait three hours for its turn on the shared guest; its long step has a limit of its own.
+    timeout-minutes: 240
     permissions:
       contents: write
       packages: write
@@ -111,6 +112,7 @@ jobs:
           enable-cache: false
       - name: Qualify committed source
         if: steps.status.outputs.published != 'true'
+        timeout-minutes: 60
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -140,7 +142,7 @@ jobs:
   maintain:
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["schedule","repository_dispatch"]'), github.event_name)
     runs-on: ${{ contains(fromJSON('["xmanatee/focus","xmanatee/pub"]'), github.repository) && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","ci-web"]') }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     # The workflow token pushes update branches and merges them; its pushes start no workflows, so this job starts them.
     permissions:
       contents: write
@@ -166,6 +168,7 @@ jobs:
         run: python3 .release/deploy.py refresh
       - name: Update dependencies on branches and merge those that passed
         if: always()
+        timeout-minutes: 60
         uses: renovatebot/github-action@266fef21329c44765ad42f9dea1f01f5d2d91084
         with:
           token: ${{ github.token }}
